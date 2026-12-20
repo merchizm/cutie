@@ -1070,7 +1070,7 @@ def test_clip_move_snaps_to_playhead_and_neighbor_edges() -> None:
 
 
 def test_export_dialog_resolution_math() -> None:
-    from app.widgets.export_dialog import _even, _first_int, resolve_output_size
+    from app.core.export_sizing import _even, _first_int, resolve_output_size
 
     assert _first_int("1280 width", 0) == 1280
     assert _first_int("Original", 7) == 7
@@ -1129,3 +1129,237 @@ def test_crop_worker_cleanup_removes_owned_temp_file() -> None:
     worker.cleanup()
 
     assert not worker.output_path.exists()
+
+
+def test_seconds_to_timecode_carries_minute_and_hour_rollover() -> None:
+    assert seconds_to_timecode(59.9999) == "00:01:00.000"
+    assert seconds_to_timecode(3599.9999) == "01:00:00.000"
+
+
+def test_app_temp_dir_respects_xdg_cache_home() -> None:
+    import os
+
+    previous = os.environ.get("XDG_CACHE_HOME")
+    with tempfile.TemporaryDirectory() as cache_root:
+        try:
+            os.environ["XDG_CACHE_HOME"] = cache_root
+            temp_dir = path_utils.app_temp_dir()
+            assert temp_dir == Path(cache_root) / "cutie" / "tmp"
+            assert temp_dir.is_dir()
+        finally:
+            if previous is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = previous
+
+
+def test_webm_export_replaces_incompatible_aac_codec_with_libopus() -> None:
+    command = build_ffmpeg_command(
+        ExportSettings(
+            input_path=Path("input.mp4"),
+            output_path=Path("output.webm"),
+            format_name="webm",
+            audio_mode="keep",
+            audio_codec="aac",
+        )
+    )
+    assert command[command.index("-c:a") + 1] == "libopus"
+
+
+def test_framerate_or_crf_override_disables_stream_copy() -> None:
+    fps_cmd = build_ffmpeg_command(
+        ExportSettings(
+            input_path=Path("input.mp4"),
+            output_path=Path("output.mp4"),
+            trim_start=1,
+            trim_end=4,
+            audio_mode="keep",
+            format_name="mp4",
+            framerate=24,
+        )
+    )
+    assert "-c" not in fps_cmd
+    assert fps_cmd[fps_cmd.index("-r") + 1] == "24"
+
+    crf_cmd = build_ffmpeg_command(
+        ExportSettings(
+            input_path=Path("input.mp4"),
+            output_path=Path("output.mp4"),
+            trim_start=1,
+            trim_end=4,
+            audio_mode="keep",
+            format_name="mp4",
+            video_crf=18,
+        )
+    )
+    assert "-c" not in crf_cmd
+    assert crf_cmd[crf_cmd.index("-crf") + 1] == "18"
+
+
+def test_original_and_timeline_audio_mix_when_both_enabled() -> None:
+    state = ProjectState()
+    state.load_source(Path("input.mp4"), duration=10, width=1920, height=1080, has_audio=True)
+    state.add_audio_clip(Path("music.mp3"), duration=4, timeline_start=1.5)
+    state.original_audio_enabled = True
+    state.original_audio_track.muted = False
+    for clip in state.original_audio_track.clips:
+        clip.muted = False
+
+    settings = export_settings_from_project(
+        state,
+        Path("out.mp4"),
+        format_name="mp4",
+        video_crf=23,
+        output_width=None,
+        output_height=None,
+        audio_mode="timeline",
+        loop_timeline_audio=True,
+    )
+    assert settings.audio_mode == "mix"
+    command = build_ffmpeg_command(settings)
+    filter_complex = command[command.index("-filter_complex") + 1]
+
+    assert "[0:a:0]" in filter_complex
+    assert "adelay=1500:all=1" in filter_complex
+    assert "amix=inputs=2:duration=first" in filter_complex
+    assert "[mixout]" in command
+
+
+def test_right_trimmed_audio_clip_disables_loop_and_exports_duration() -> None:
+    history = UndoHistory(limit=5)
+    state = ProjectState()
+    state.load_source(Path("input.mp4"), duration=10, width=1920, height=1080, has_audio=True)
+    clip = state.add_audio_clip(Path("music.mp3"), duration=6, timeline_start=1)
+    assert clip.loop
+
+    assert history.execute(state, TrimClipCommand(clip.id, "right", 4))
+    assert not clip.loop
+    assert clip.duration == 3
+
+    settings = export_settings_from_project(
+        state,
+        Path("out.mp4"),
+        format_name="mp4",
+        video_crf=23,
+        output_width=None,
+        output_height=None,
+        audio_mode="replace",
+        loop_timeline_audio=True,
+    )
+    command = build_ffmpeg_command(settings)
+    music_input = command.index("music.mp3")
+    assert "-stream_loop" not in command[:music_input]
+    assert "-t" in command[:music_input]
+    assert "00:00:03.000" in command[:music_input]
+
+    history.undo(state)
+    assert clip.loop
+    assert clip.duration == 6
+
+
+def test_two_pass_first_pass_with_segments_omits_audio_filter_outputs() -> None:
+    commands = build_ffmpeg_commands(
+        ExportSettings(
+            input_path=Path("input.mp4"),
+            output_path=Path("out.mp4"),
+            format_name="mp4",
+            audio_mode="keep",
+            target_video_bitrate_kbps=4000,
+            video_segments=((0, 3), (4, 8)),
+            video_segment_timeline_starts=(0, 3),
+            video_segment_audio_muted=(False, False),
+        ),
+        passlog_path=Path("passlog"),
+    )
+    first, second = commands
+    assert "[aout]" not in first
+    assert "concat=n=2:v=1:a=0" in first[first.index("-filter_complex") + 1]
+    assert "-an" in first
+    assert "[aout]" in second
+
+
+def test_non_overlapping_start_does_not_overlap_previous_clip_when_pushed_left() -> None:
+    state = ProjectState()
+    state.load_source(Path("input.mp4"), duration=20, width=1920, height=1080, has_audio=True)
+    first = state.add_audio_clip(Path("a.mp3"), duration=3.0, timeline_start=0.0)
+    second = state.add_audio_clip(Path("b.mp3"), duration=2.5, timeline_start=3.5)
+    third = state.add_audio_clip(Path("c.mp3"), duration=2.0, timeline_start=10.0)
+    state.snap_threshold = 0.0
+
+    assert state.move_clip(third.id, 3.2)
+    assert third.timeline_start >= second.timeline_end
+    assert not (third.timeline_start < first.timeline_end and third.timeline_end > first.timeline_start)
+
+
+def test_apply_working_video_preserves_existing_timeline_splits() -> None:
+    state = ProjectState()
+    state.load_source(Path("input.mp4"), duration=10, width=1920, height=1080, has_audio=True)
+    assert state.split_at(4.0)
+    assert len(state.video_segments) == 2
+
+    state.apply_working_video(Path("cropped.mp4"), duration=10, width=1280, height=720)
+
+    assert len(state.video_segments) == 2
+    assert all(seg.source_path == Path("cropped.mp4") for seg in state.video_segments)
+    assert state.video_segments[0].source_out == 4.0
+    assert state.video_segments[1].source_in == 4.0
+
+
+def test_undo_history_clear_empties_undo_and_redo_stacks() -> None:
+    history = UndoHistory(limit=5)
+    state = ProjectState()
+    state.load_source(Path("input.mp4"), duration=10, width=1920, height=1080, has_audio=True)
+    assert history.execute(state, ToggleOriginalAudioCommand())
+    history.undo(state)
+    assert history.redo_stack
+
+    history.clear()
+
+    assert history.undo_stack == ()
+    assert history.redo_stack == ()
+
+
+def test_export_worker_drains_large_stderr_and_cleans_partial_output_on_failure() -> None:
+    import sys
+    import app.core.export_worker as export_worker_mod
+
+    with tempfile.TemporaryDirectory() as tmp:
+        output_file = Path(tmp) / "partial.mp4"
+        output_file.write_bytes(b"corrupt-partial-data")
+        settings = ExportSettings(input_path=Path("in.mp4"), output_path=output_file)
+        progress_values: list[float] = []
+        done_result: list[tuple[bool, str]] = []
+
+        script = (
+            "import sys\n"
+            "sys.stdout.write('out_time_ms=-500\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.stderr.write(('warning line\\n' * 12000) + 'Fatal encode error\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.write('out_time_ms=2000000\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.exit(1)\n"
+        )
+        worker_logger = logging.getLogger("app.core.export_worker")
+        previous_disabled = worker_logger.disabled
+        original_builder = export_worker_mod.build_ffmpeg_commands
+        try:
+            worker_logger.disabled = True
+            export_worker_mod.build_ffmpeg_commands = (
+                lambda *_args, **_kwargs: [[sys.executable, "-c", script, str(output_file)]]
+            )
+            worker = export_worker_mod.ExportWorker(
+                settings,
+                expected_duration=4.0,
+                on_progress=progress_values.append,
+                on_done=lambda ok, msg: done_result.append((ok, msg)),
+            )
+            worker.start()
+            worker.wait(timeout=10.0)
+        finally:
+            worker_logger.disabled = previous_disabled
+            export_worker_mod.build_ffmpeg_commands = original_builder
+
+        assert done_result == [(False, "Fatal encode error")]
+        assert progress_values and all(0.0 <= p <= 1.0 for p in progress_values)
+        assert not output_file.exists()

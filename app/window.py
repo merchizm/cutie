@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
@@ -11,7 +12,6 @@ gi.require_version("Adw", "1")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, GLib, Gdk, Gio, Gtk
 
-from app.core.crop_worker import CropWorker
 from app.core.commands import (
     AddAudioClipCommand,
     ApplyWorkingVideoCommand,
@@ -19,10 +19,13 @@ from app.core.commands import (
     MoveClipCommand,
     ResetToOriginalVideoCommand,
     SplitAtCommand,
+    StateCommand,
     ToggleOriginalAudioCommand,
+    ToggleSelectedAudioMuteCommand,
     TrimClipCommand,
     TrimVideoRangeCommand,
 )
+from app.core.crop_worker import CropWorker
 from app.core.export_worker import ExportWorker
 from app.core.ffmpeg_command_builder import export_settings_from_project, project_state_for_export
 from app.core.ffprobe_reader import FFprobeError, read_media_duration, read_media_info
@@ -30,8 +33,8 @@ from app.core.media_info import MediaInfo
 from app.core.project_references import referenced_media_paths
 from app.core.project_state import AudioClip, CropRecord, ProjectState
 from app.core.undo_history import UndoHistory
-from app.utils.numbers import even_floor
 from app.utils.logging_config import configure_logging
+from app.utils.numbers import even_floor
 from app.utils.paths import default_output_path, open_folder
 from app.utils.timecode import seconds_to_label
 from app.widgets.export_dialog import DialogExportOptions, ExportSettingsDialog
@@ -50,6 +53,7 @@ class CutieWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app, title="Cutie")
         self.set_default_size(1100, 720)
+        self._configure_window_icon()
 
         self.media_info: MediaInfo | None = None
         self.state = ProjectState()
@@ -60,6 +64,8 @@ class CutieWindow(Adw.ApplicationWindow):
         self.owned_temp_files: set[Path] = set()
         self.undo_history = UndoHistory(UNDO_LIMIT)
         self.video_has_audio = False
+        self._drag_base_state: ProjectState | None = None
+        self._pending_drag_command: StateCommand | None = None
 
         self.toast_overlay = Adw.ToastOverlay()
         toolbar_view = Adw.ToolbarView()
@@ -81,6 +87,8 @@ class CutieWindow(Adw.ApplicationWindow):
         self.timeline.on_clip_moved = self._clip_moved
         self.timeline.on_clip_trimmed = self._clip_trimmed
         self.timeline.on_files_dropped = self._timeline_files_dropped
+        self.timeline.on_drag_begin_edit = self._timeline_drag_begin
+        self.timeline.on_drag_end_edit = self._timeline_drag_end
 
         self.metadata_group = Adw.PreferencesGroup(title="Video")
         self.metadata_rows: dict[str, Adw.ActionRow] = {}
@@ -136,27 +144,37 @@ class CutieWindow(Adw.ApplicationWindow):
         self._install_drop_target()
         self._install_shortcuts()
         self._set_empty_metadata()
+        self._sync_original_audio_controls()
         self.connect("close-request", self._close_request)
+
+    def _configure_window_icon(self) -> None:
+        local_icons = Path(__file__).resolve().parent.parent / "packaging" / "linux" / "icons"
+        display = Gdk.Display.get_default()
+        if display is not None and local_icons.is_dir():
+            icon_theme = Gtk.IconTheme.get_for_display(display)
+            icon_theme.add_search_path(str(local_icons))
+        Gtk.Window.set_default_icon_name("dev.mce.Cutie")
+        self.set_icon_name("dev.mce.Cutie")
 
     def _build_header(self) -> Adw.HeaderBar:
         header = Adw.HeaderBar()
-        open_button = Gtk.Button(label="Open")
-        open_button.add_css_class("suggested-action")
-        open_button.connect("clicked", self._choose_video)
+        self.open_button = Gtk.Button(label="Open")
+        self.open_button.add_css_class("suggested-action")
+        self.open_button.connect("clicked", self._choose_video)
 
-        media_button = Gtk.Button(label="Add Media")
-        media_button.set_icon_name("list-add-symbolic")
-        media_button.set_tooltip_text("Add a video or audio file to the timeline")
-        media_button.connect("clicked", self._choose_media)
+        self.header_media_button = Gtk.Button(label="Add Media")
+        self.header_media_button.set_icon_name("list-add-symbolic")
+        self.header_media_button.set_tooltip_text("Add a video or audio file to the timeline")
+        self.header_media_button.connect("clicked", self._choose_media)
 
-        export_button = Gtk.Button()
-        export_button.set_icon_name("document-send-symbolic")
-        export_button.set_tooltip_text("Export")
-        export_button.connect("clicked", self._start_export)
+        self.export_button = Gtk.Button()
+        self.export_button.set_icon_name("document-send-symbolic")
+        self.export_button.set_tooltip_text("Export")
+        self.export_button.connect("clicked", self._start_export)
 
-        header.pack_start(open_button)
-        header.pack_start(media_button)
-        header.pack_end(export_button)
+        header.pack_start(self.open_button)
+        header.pack_start(self.header_media_button)
+        header.pack_end(self.export_button)
         return header
 
     def _build_timeline_toolbar(self) -> Gtk.Box:
@@ -167,17 +185,19 @@ class CutieWindow(Adw.ApplicationWindow):
         self.crop_button = Gtk.ToggleButton(label="Crop")
         self.crop_button.set_tooltip_text("Crop video resolution")
         self.crop_button.connect("toggled", self._crop_button_toggled)
-        self.split_button = self._tool_button("edit-cut-symbolic", "Split at playhead")
+        self.split_button = self._tool_button("edit-cut-symbolic", "Split at playhead (S)")
         self.split_button.connect("clicked", self._split_at_playhead)
-        self.delete_button = self._tool_button("edit-delete-symbolic", "Delete selected clip")
+        self.delete_button = self._tool_button("edit-delete-symbolic", "Delete selected clip (Del)")
         self.delete_button.connect("clicked", self._delete_selected_clip)
+        self.mute_clip_button = self._tool_button("audio-volume-muted-symbolic", "Mute or unmute selected clip (M)")
+        self.mute_clip_button.connect("clicked", self._toggle_selected_clip_mute)
         self.original_audio_button = self._tool_button("audio-volume-high-symbolic", "Toggle original audio")
         self.original_audio_button.connect("clicked", self._toggle_original_audio)
         self.reset_original_button = self._tool_button("edit-clear-symbolic", "Reset to original video")
         self.reset_original_button.connect("clicked", self._reset_to_original)
-        self.undo_button = self._tool_button("edit-undo-symbolic", "Undo")
+        self.undo_button = self._tool_button("edit-undo-symbolic", "Undo (Ctrl+Z)")
         self.undo_button.connect("clicked", lambda _button: self._undo())
-        self.redo_button = self._tool_button("edit-redo-symbolic", "Redo")
+        self.redo_button = self._tool_button("edit-redo-symbolic", "Redo (Ctrl+Shift+Z)")
         self.redo_button.connect("clicked", lambda _button: self._redo())
         for child in (
             self.add_media_button,
@@ -185,6 +205,7 @@ class CutieWindow(Adw.ApplicationWindow):
             self.preview.crop_tools_revealer,
             self.split_button,
             self.delete_button,
+            self.mute_clip_button,
             self.original_audio_button,
             self.reset_original_button,
             self.undo_button,
@@ -198,6 +219,31 @@ class CutieWindow(Adw.ApplicationWindow):
         button.set_icon_name(icon_name)
         button.set_tooltip_text(tooltip)
         return button
+
+    def _is_busy(self) -> bool:
+        return self.worker is not None or self.crop_worker is not None
+
+    def _update_busy_controls(self) -> None:
+        busy = self._is_busy()
+        for widget in (
+            self.open_button,
+            self.header_media_button,
+            self.export_button,
+            self.add_media_button,
+            self.crop_button,
+            self.split_button,
+            self.delete_button,
+            self.mute_clip_button,
+            self.reset_original_button,
+            self.undo_button,
+            self.redo_button,
+            self.timeline,
+        ):
+            widget.set_sensitive(not busy)
+        if busy:
+            self.original_audio_button.set_sensitive(False)
+        else:
+            self._sync_original_audio_controls()
 
     def _install_drop_target(self) -> None:
         try:
@@ -213,6 +259,14 @@ class CutieWindow(Adw.ApplicationWindow):
         controller.connect("key-pressed", self._key_pressed)
         self.add_controller(controller)
 
+    def _focus_is_text_input(self) -> bool:
+        focus = self.get_focus()
+        if focus is None:
+            return False
+        if isinstance(focus, (Gtk.Editable, Gtk.Text, Gtk.SpinButton)):
+            return True
+        return focus.get_ancestor(Gtk.SpinButton) is not None
+
     def _key_pressed(
         self,
         _controller: Gtk.EventControllerKey,
@@ -220,9 +274,16 @@ class CutieWindow(Adw.ApplicationWindow):
         _keycode: int,
         state: Gdk.ModifierType,
     ) -> bool:
+        key = Gdk.keyval_name(keyval) or ""
+        if self._focus_is_text_input():
+            if key == "Escape":
+                self.set_focus(None)
+                return True
+            return False
+        if self._is_busy():
+            return False
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
-        key = Gdk.keyval_name(keyval) or ""
         if key == "space":
             self.preview.toggle_playback()
             return True
@@ -232,13 +293,16 @@ class CutieWindow(Adw.ApplicationWindow):
         if key in ("s", "S") or (ctrl and key.lower() == "b"):
             self._split_at_playhead(self.split_button)
             return True
+        if key in ("m", "M") and not ctrl:
+            self._toggle_selected_clip_mute(self.mute_clip_button)
+            return True
         if ctrl and key.lower() == "z" and not shift:
             self._undo()
             return True
         if (ctrl and shift and key.lower() == "z") or (ctrl and key.lower() == "y"):
             self._redo()
             return True
-        if key in ("plus", "KP_Add", "asterisk"):
+        if key in ("plus", "KP_Add", "asterisk", "equal"):
             self.timeline.zoom_in()
             return True
         if key in ("minus", "KP_Subtract"):
@@ -252,7 +316,22 @@ class CutieWindow(Adw.ApplicationWindow):
             return True
         return False
 
+    def open_path(self, path: Path) -> None:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
+        suffix = path.suffix.lower()
+        if suffix in VIDEO_SUFFIXES:
+            self._load_video(path)
+        elif suffix in AUDIO_SUFFIXES:
+            self._load_audio_clip(path, self.state.playhead_time)
+        else:
+            self._toast("Unsupported file type.")
+
     def _handle_drop(self, _target: Gtk.DropTarget, value: object, _x: float, _y: float) -> bool:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return False
         try:
             files = value.get_files()
         except AttributeError:
@@ -274,6 +353,9 @@ class CutieWindow(Adw.ApplicationWindow):
         return False
 
     def _choose_video(self, _button: Gtk.Button) -> None:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
         dialog = Gtk.FileChooserNative(
             title="Open Video",
             transient_for=self,
@@ -298,6 +380,9 @@ class CutieWindow(Adw.ApplicationWindow):
         dialog.destroy()
 
     def _choose_media(self, _button: Gtk.Button) -> None:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
         dialog = Gtk.FileChooserNative(
             title="Add Media",
             transient_for=self,
@@ -344,6 +429,9 @@ class CutieWindow(Adw.ApplicationWindow):
         dialog.destroy()
 
     def _load_video(self, path: Path) -> None:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
         pending_audio = copy.deepcopy(self.state.audio_clips) if self.state.original_video_path is None else []
         self._toast("Reading video metadata.")
         future = self.probe_executor.submit(read_media_info, path)
@@ -366,6 +454,7 @@ class CutieWindow(Adw.ApplicationWindow):
             logger.exception("Failed to read video metadata: %s", path)
             self._toast("Could not read video metadata.")
             return False
+        self.undo_history.clear()
         self.media_info = info
         self.video_has_audio = info.has_audio
         self.state.load_source(path, info.duration, info.width, info.height, info.has_audio)
@@ -374,21 +463,24 @@ class CutieWindow(Adw.ApplicationWindow):
             self.state.original_audio_enabled = False
             self.state.original_audio_track.muted = True
             self.state.select_clip(pending_audio[0].id)
+        self._cleanup_unreferenced_temp_files()
+        effective_duration = self.state.duration or info.duration
         self.preview.load_file(str(path), info.duration)
         self.preview.set_source_size(info.width, info.height)
         self.preview.set_crop(False, 0.0, 0.0, 1.0, 1.0)
-        self.playback.set_duration(info.duration)
-        self.timeline.set_duration(info.duration)
+        self.playback.set_duration(effective_duration)
+        self.timeline.set_duration(effective_duration)
         self.timeline.set_video_name(info.filename)
-        self.timeline.set_video_segments(self.state.video_segments)
-        self._sync_timeline_audio()
-        self._sync_original_audio_controls()
+        self._sync_timeline_views()
         self.last_output_path = default_output_path(path, "mp4")
         self._set_metadata(info)
         self._toast("Video loaded.")
         return False
 
     def _load_audio_clip(self, path: Path, seconds: float) -> None:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
         self._toast("Reading audio metadata.")
         future = self.probe_executor.submit(read_media_duration, path)
         future.add_done_callback(
@@ -415,6 +507,9 @@ class CutieWindow(Adw.ApplicationWindow):
         return False
 
     def _reset_to_original(self, _button: Gtk.Button) -> None:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
         if self.state.original_video_path is None:
             self._toast("Open a video first.")
             return
@@ -446,15 +541,13 @@ class CutieWindow(Adw.ApplicationWindow):
             return False
         self.media_info = info
         self.video_has_audio = info.has_audio
+        effective_duration = self.state.duration or info.duration
         self.preview.load_file(str(path), info.duration)
         self.preview.set_source_size(info.width, info.height)
         self.preview.set_crop(False, 0.0, 0.0, 1.0, 1.0)
-        self.playback.set_duration(info.duration)
-        self.timeline.update_duration(info.duration)
+        self.playback.set_duration(effective_duration)
         self.timeline.set_video_name(path.name)
-        self.timeline.set_video_segments(self.state.video_segments)
-        self._sync_timeline_audio()
-        self._sync_original_audio_controls()
+        self._sync_timeline_views()
         self.last_output_path = default_output_path(path, "mp4")
         self._set_metadata(info)
         self._cleanup_unreferenced_temp_files()
@@ -462,20 +555,29 @@ class CutieWindow(Adw.ApplicationWindow):
         return False
 
     def _start_export(self, _button: Gtk.Button) -> None:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
         if self.media_info is None:
             self._toast("Open a video first.")
             return
+        self.preview.pause()
         default_path = self.last_output_path or default_output_path(self.media_info.path, "mp4")
         dialog = ExportSettingsDialog(
             self,
             default_path,
             bool(self.state.active_audio_clip()),
-            self.state.original_audio_enabled,
+            self.state.original_audio_enabled and self.state.source_has_audio,
             self._begin_export,
+            source_width=self.state.working_width or self.media_info.width,
+            source_height=self.state.working_height or self.media_info.height,
         )
         dialog.present()
 
     def _begin_export(self, options: DialogExportOptions) -> None:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
         export_state = project_state_for_export(
             self.state,
             options.output_width,
@@ -504,10 +606,11 @@ class CutieWindow(Adw.ApplicationWindow):
         except ValueError as exc:
             self._toast(str(exc))
             return
-        expected_duration = max(
-            sum(segment.end - segment.start for segment in export_state.active_video_segments()),
-            0.001,
+        video_end = max(
+            (segment.timeline_end for segment in export_state.active_video_segments()),
+            default=0.0,
         )
+        expected_duration = max(video_end, 0.001)
         self.progress.set_fraction(0)
         self.progress.set_text("Exporting")
         self.open_folder_button.set_sensitive(False)
@@ -519,13 +622,17 @@ class CutieWindow(Adw.ApplicationWindow):
             lambda progress: GLib.idle_add(self._set_progress, progress),
             lambda success, message: GLib.idle_add(self._export_done, success, message),
         )
+        self._update_busy_controls()
         self.worker.start()
 
     def _export_done(self, success: bool, message: str) -> bool:
         self.progress.set_text("Done" if success else "Failed")
+        if not success:
+            self.progress.set_fraction(0.0)
         self.open_folder_button.set_sensitive(success and self.last_output_path is not None)
         self.cancel_export_button.set_sensitive(False)
         self.worker = None
+        self._update_busy_controls()
         self._toast(message)
         return False
 
@@ -546,12 +653,39 @@ class CutieWindow(Adw.ApplicationWindow):
         self.timeline.set_position(seconds)
         self.playback.update_position(seconds, is_playing)
 
-    def _trim_changed(self, start: float, end: float) -> None:
-        changed = self.undo_history.execute(self.state, TrimVideoRangeCommand(start, end))
-        self.timeline.set_video_segments(self.state.video_segments)
-        self._sync_timeline_audio()
+    def _timeline_drag_begin(self) -> None:
+        self._drag_base_state = copy.deepcopy(self.state)
+        self._pending_drag_command = None
+
+    def _timeline_drag_end(self) -> None:
+        base_state = self._drag_base_state
+        command = self._pending_drag_command
+        self._drag_base_state = None
+        self._pending_drag_command = None
+        if base_state is not None:
+            self.state = base_state
+            if command is not None and self.undo_history.execute(self.state, command):
+                self._cleanup_unreferenced_temp_files()
+            self._sync_timeline_views()
+
+    def _execute_timeline_edit(self, command: StateCommand) -> bool:
+        if self._drag_base_state is not None:
+            preview_state = copy.deepcopy(self._drag_base_state)
+            if command.execute(preview_state):
+                self.state = preview_state
+                self._pending_drag_command = command
+                return True
+            self.state = copy.deepcopy(self._drag_base_state)
+            self._pending_drag_command = None
+            return False
+        changed = self.undo_history.execute(self.state, command)
         if changed:
             self._cleanup_unreferenced_temp_files()
+        return changed
+
+    def _trim_changed(self, start: float, end: float) -> None:
+        self._execute_timeline_edit(TrimVideoRangeCommand(start, end))
+        self._sync_timeline_views()
         current = self.preview.get_position()
         if current < start:
             self._seek_preview(start)
@@ -562,11 +696,15 @@ class CutieWindow(Adw.ApplicationWindow):
         if not enabled:
             self.state.clear_pending_crop()
             return
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
         crop = self._crop_pixels(x, y, width, height)
         if crop is None or self.state.working_video_path is None:
             self.state.clear_pending_crop()
             self._toast("Open a video before cropping.")
             return
+        self.preview.pause()
         self.state.set_pending_crop(x, y, width, height)
         self.progress.set_fraction(0)
         self.progress.set_text("Cropping")
@@ -582,6 +720,7 @@ class CutieWindow(Adw.ApplicationWindow):
             on_crop_done,
             dispatch_done=lambda callback, success, path, message: GLib.idle_add(callback, success, path, message),
         )
+        self._update_busy_controls()
         self.crop_worker.start()
 
     def _crop_done(
@@ -596,6 +735,7 @@ class CutieWindow(Adw.ApplicationWindow):
         height: float,
     ) -> bool:
         self.crop_worker = None
+        self._update_busy_controls()
         if not success or path is None:
             self.progress.set_text("Idle")
             self.state.clear_pending_crop()
@@ -655,15 +795,15 @@ class CutieWindow(Adw.ApplicationWindow):
             ),
         )
         self._cleanup_unreferenced_temp_files()
+        effective_duration = self.state.duration or info.duration
         self.preview.load_file(str(path), info.duration)
         self.preview.set_source_size(info.width, info.height)
         self.preview.set_crop(False, 0.0, 0.0, 1.0, 1.0)
-        self.playback.set_duration(info.duration)
-        self.timeline.set_duration(info.duration)
+        self.playback.set_duration(effective_duration)
+        self.timeline.set_duration(effective_duration)
         self.timeline.set_video_name(path.name)
-        self.timeline.set_video_segments(self.state.video_segments)
-        self._sync_timeline_audio()
-        self._sync_original_audio_controls()
+        self._sync_timeline_views()
+        self._seek_preview(self.state.playhead_time)
         self._set_metadata(info)
         self._toast("Crop applied to working video.")
         return False
@@ -674,74 +814,96 @@ class CutieWindow(Adw.ApplicationWindow):
         self.timeline.set_audio_clips(self.state.audio_clips, self.state.selected_clip_id)
 
     def _clip_moved(self, clip_id: str, timeline_start: float) -> None:
-        if self.undo_history.execute(self.state, MoveClipCommand(clip_id, timeline_start)):
-            self.timeline.set_video_segments(self.state.video_segments)
-            self._sync_timeline_audio()
-            self._cleanup_unreferenced_temp_files()
-        else:
-            self.timeline.set_video_segments(self.state.video_segments)
-            self._sync_timeline_audio()
+        self._execute_timeline_edit(MoveClipCommand(clip_id, timeline_start))
+        self._sync_timeline_views()
 
     def _clip_trimmed(self, clip_id: str, side: str, seconds: float) -> None:
-        if self.undo_history.execute(self.state, TrimClipCommand(clip_id, side, seconds)):
-            self.timeline.set_video_segments(self.state.video_segments)
-            self._sync_timeline_audio()
-            self._cleanup_unreferenced_temp_files()
-        else:
-            self.timeline.set_video_segments(self.state.video_segments)
-            self._sync_timeline_audio()
+        self._execute_timeline_edit(TrimClipCommand(clip_id, side, seconds))
+        self._sync_timeline_views()
 
     def _delete_selected_clip(self, _button: Gtk.Button) -> None:
+        if self._is_busy():
+            return
         if self.undo_history.execute(self.state, DeleteSelectedClipCommand()):
-            self.timeline.set_video_segments(self.state.video_segments)
-            self._sync_timeline_audio()
             self._cleanup_unreferenced_temp_files()
+            self._sync_timeline_views()
             self._toast("Selected clip removed.")
         else:
-            self.timeline.set_video_segments(self.state.video_segments)
-            self._sync_timeline_audio()
+            self._sync_timeline_views()
 
     def _split_at_playhead(self, _button: Gtk.Button) -> None:
+        if self._is_busy():
+            return
         if self.media_info is None:
             self._toast("Open a video first.")
             return
         if self.undo_history.execute(self.state, SplitAtCommand(self.state.playhead_time)):
-            self.timeline.set_video_segments(self.state.video_segments)
-            self._sync_timeline_audio()
             self._cleanup_unreferenced_temp_files()
+            self._sync_timeline_views()
             self._toast(f"Split at {seconds_to_label(self.state.playhead_time)}.")
         else:
-            self._toast("Move the playhead inside a video segment to split.")
+            self._toast("Move the playhead inside a clip to split.")
+
+    def _toggle_selected_clip_mute(self, _button: Gtk.Button) -> None:
+        if self._is_busy():
+            return
+        if self.undo_history.execute(self.state, ToggleSelectedAudioMuteCommand()):
+            self._cleanup_unreferenced_temp_files()
+            self._sync_timeline_views()
+            self._toast("Updated selected clip audio mute.")
+        else:
+            self._toast("Select a clip with audio to mute or unmute.")
 
     def _toggle_original_audio(self, _button: Gtk.Button) -> None:
+        if self._is_busy():
+            return
         if not self.video_has_audio:
             self._toast("This video has no original audio.")
             return
         if not self.undo_history.execute(self.state, ToggleOriginalAudioCommand()):
             self._toast("This video has no original audio.")
             return
-        self._sync_timeline_audio()
         self._cleanup_unreferenced_temp_files()
+        self._sync_timeline_views()
         self._toast("Original audio on." if self.state.original_audio_enabled else "Original audio muted.")
 
-    def _sync_timeline_audio(self) -> None:
+    def _sync_timeline_views(self) -> None:
+        effective_duration = self.state.duration or self.state.working_duration
+        self.state.playhead_time = min(max(self.state.playhead_time, 0.0), effective_duration)
+        self.timeline.set_video_segments(self.state.video_segments)
+        self.timeline.update_duration(effective_duration)
         mode = "keep" if self.state.original_audio_enabled else "mute"
-        self.timeline.update_duration(self.state.duration or self.state.working_duration)
         self.timeline.set_audio_state(mode, None, self.state.source_has_audio)
         self.timeline.set_original_audio_clips(self.state.original_audio_track.clips)
         self.timeline.set_audio_clips(self.state.audio_clips, self.state.selected_clip_id)
+        self.preview.set_timeline_segments(
+            self.state.video_segments,
+            self.state.original_audio_track.clips,
+            effective_duration,
+        )
         self.preview.set_timeline_audio_clips(self.state.active_audio_clips())
-        self.preview.set_original_audio_preview_enabled(self.state.original_audio_enabled and self.state.source_has_audio)
+        self.preview.set_original_audio_preview_enabled(
+            self.state.original_audio_enabled and self.state.source_has_audio
+        )
+        self.playback.update_duration(effective_duration, self.state.playhead_time, self.preview.is_playing())
         self._sync_original_audio_controls()
 
     def _sync_original_audio_controls(self) -> None:
-        enabled = self.video_has_audio and self.state.source_has_audio
+        enabled = self.video_has_audio and self.state.source_has_audio and not self._is_busy()
         self.original_audio_button.set_sensitive(enabled)
+        self.original_audio_button.set_icon_name(
+            "audio-volume-high-symbolic"
+            if (self.state.original_audio_enabled and self.state.source_has_audio)
+            else "audio-volume-muted-symbolic"
+        )
         self.original_audio_button.set_tooltip_text(
-            "Toggle original audio" if enabled else "This video has no original audio"
+            "Toggle original audio" if (self.video_has_audio and self.state.source_has_audio) else "This video has no original audio"
         )
 
     def _timeline_files_dropped(self, paths: list[Path], seconds: float, track_type: str) -> None:
+        if self._is_busy():
+            self._toast("Wait for the current operation to finish.")
+            return
         path = paths[0]
         if track_type == "audio" or path.suffix.lower() in AUDIO_SUFFIXES:
             self._load_audio_clip(path, seconds)
@@ -762,18 +924,18 @@ class CutieWindow(Adw.ApplicationWindow):
     def _add_audio_clip(self, path: Path, duration: float, seconds: float) -> AudioClip:
         command = AddAudioClipCommand(path, duration, seconds)
         if not self.undo_history.execute(self.state, command):
-            self.timeline.set_video_segments(self.state.video_segments)
-            self._sync_timeline_audio()
+            self._sync_timeline_views()
             raise RuntimeError("Could not add audio clip.")
         clip = command.added_clip
         if clip is None:
             clip = self.state.audio_clips[-1]
-        self.timeline.set_video_segments(self.state.video_segments)
-        self._sync_timeline_audio()
         self._cleanup_unreferenced_temp_files()
+        self._sync_timeline_views()
         return clip
 
     def _undo(self) -> None:
+        if self._is_busy():
+            return
         previous = self.undo_history.undo(self.state)
         if previous is None:
             self._toast("Nothing to undo.")
@@ -784,6 +946,8 @@ class CutieWindow(Adw.ApplicationWindow):
         self._toast("Undo.")
 
     def _redo(self) -> None:
+        if self._is_busy():
+            return
         next_state = self.undo_history.redo(self.state)
         if next_state is None:
             self._toast("Nothing to redo.")
@@ -794,6 +958,7 @@ class CutieWindow(Adw.ApplicationWindow):
         self._toast("Redo.")
 
     def _restore_state_to_ui(self) -> None:
+        effective_duration = self.state.duration or self.state.working_duration
         if self.state.working_video_path:
             path = self.state.working_video_path
             future = self.probe_executor.submit(read_media_info, path)
@@ -802,13 +967,12 @@ class CutieWindow(Adw.ApplicationWindow):
             )
             self.preview.load_file(str(self.state.working_video_path), self.state.working_duration)
             self.preview.set_source_size(self.state.working_width, self.state.working_height)
-            self.playback.set_duration(self.state.working_duration)
-            self.timeline.set_duration(self.state.duration or self.state.working_duration)
+            self.playback.set_duration(effective_duration)
+            self.timeline.set_duration(effective_duration)
             self.timeline.set_video_name(self.state.working_video_path.name)
         self.preview.set_crop(False, 0.0, 0.0, 1.0, 1.0)
-        self.timeline.set_video_segments(self.state.video_segments)
-        self.timeline.set_position(self.state.playhead_time)
-        self._sync_timeline_audio()
+        self._sync_timeline_views()
+        self._seek_preview(self.state.playhead_time)
 
     def _restore_metadata_loaded(self, future: Future[MediaInfo], path: Path) -> bool:
         if self.state.working_video_path != path:
@@ -873,10 +1037,13 @@ class CutieWindow(Adw.ApplicationWindow):
         self.toast_overlay.add_toast(Adw.Toast(title=message))
 
     def _close_request(self, *_args: object) -> bool:
+        self.preview.cleanup()
         if self.worker is not None:
             self.worker.cancel()
+            self.worker.wait(timeout=1.5)
         if self.crop_worker is not None:
             self.crop_worker.cancel()
+            self.crop_worker.wait(timeout=1.5)
         self.probe_executor.shutdown(wait=False, cancel_futures=True)
         self._cleanup_temp_files()
         return False
@@ -906,13 +1073,29 @@ class CutieWindow(Adw.ApplicationWindow):
 
 class CutieApplication(Adw.Application):
     def __init__(self) -> None:
-        super().__init__(application_id="dev.mce.Cutie", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        super().__init__(
+            application_id="dev.mce.Cutie",
+            flags=Gio.ApplicationFlags.HANDLES_OPEN,
+        )
 
     def do_activate(self) -> None:
-        window = self.props.active_window
-        if window is None:
-            window = CutieWindow(self)
+        window = self._ensure_window()
         window.present()
+
+    def do_open(self, files: list[Gio.File], _n_files: int, _hint: str) -> None:
+        window = self._ensure_window()
+        window.present()
+        for file in files:
+            raw_path = file.get_path()
+            if raw_path:
+                window.open_path(Path(raw_path))
+                break
+
+    def _ensure_window(self) -> CutieWindow:
+        window = self.props.active_window
+        if window is None or not isinstance(window, CutieWindow):
+            window = CutieWindow(self)
+        return window
 
 
 def _format_size(size_bytes: int) -> str:
@@ -924,7 +1107,7 @@ def _format_size(size_bytes: int) -> str:
     return f"{size_bytes} B"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     configure_logging()
     app = CutieApplication()
-    return app.run(None)
+    return app.run(sys.argv if argv is None else argv)

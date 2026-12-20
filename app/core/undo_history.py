@@ -37,6 +37,10 @@ class UndoHistory:
                 paths.update(referenced_paths())
         return paths
 
+    def clear(self) -> None:
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+
     def push(self, state: ProjectState) -> None:
         self._undo_stack.append(copy.deepcopy(state))
         if len(self._undo_stack) > self.limit:

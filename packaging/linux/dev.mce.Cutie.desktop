@@ -2,8 +2,11 @@
 Type=Application
 Name=Cutie
 Comment=Lightweight FFmpeg video editing
-Exec=cutie
+Exec=cutie %f
 Icon=dev.mce.Cutie
 Terminal=false
-Categories=AudioVideo;Video;GTK;
+Categories=AudioVideo;Video;AudioVideoEditing;GTK;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/x-flv;video/x-ms-wmv;video/mp2t;
+Keywords=video;editor;ffmpeg;trim;crop;audio;
 StartupNotify=true
+StartupWMClass=dev.mce.Cutie

@@ -2,14 +2,10 @@ from __future__ import annotations
 
 
 def seconds_to_timecode(seconds: float) -> str:
-    seconds = max(0.0, float(seconds))
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    whole_seconds = int(seconds % 60)
-    millis = int(round((seconds - int(seconds)) * 1000))
-    if millis == 1000:
-        whole_seconds += 1
-        millis = 0
+    total_millis = int(round(max(0.0, float(seconds)) * 1000))
+    total_seconds, millis = divmod(total_millis, 1000)
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, whole_seconds = divmod(rem, 60)
     return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d}.{millis:03d}"
 
 

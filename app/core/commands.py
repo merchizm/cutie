@@ -195,7 +195,7 @@ class TrimClipCommand:
         self.clip_id = clip_id
         self.side = side
         self.seconds = seconds
-        self._previous_ranges: dict[str, tuple[float, float, float]] = {}
+        self._previous_ranges: dict[str, tuple[float, float, float, bool]] = {}
 
     def execute(self, state: ProjectState) -> bool:
         if self.side not in {"left", "right"}:
@@ -204,7 +204,7 @@ class TrimClipCommand:
         if not targets:
             return False
         self._previous_ranges = {
-            clip.id: (clip.timeline_start, clip.source_in, clip.source_out)
+            clip.id: (clip.timeline_start, clip.source_in, clip.source_out, clip.loop)
             for clip in targets
         }
         changed = (
@@ -218,12 +218,13 @@ class TrimClipCommand:
         return False
 
     def undo(self, state: ProjectState) -> None:
-        for clip_id, (timeline_start, source_in, source_out) in self._previous_ranges.items():
+        for clip_id, (timeline_start, source_in, source_out, loop) in self._previous_ranges.items():
             clip = state.find_clip(clip_id)
             if clip is not None:
                 clip.timeline_start = timeline_start
                 clip.source_in = source_in
                 clip.source_out = source_out
+                clip.loop = loop
         state.refresh_duration()
 
 

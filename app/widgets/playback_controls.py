@@ -61,6 +61,13 @@ class PlaybackControls(Gtk.Box):
         self.set_sensitive(self._duration > 0)
         self.update_position(0, False)
 
+    def update_duration(self, duration: float, position: float | None = None, is_playing: bool = False) -> None:
+        self._duration = max(duration, 0.0)
+        self.time_spin.get_adjustment().set_upper(max(self._duration, 0.1))
+        self.set_sensitive(self._duration > 0)
+        current = self.time_spin.get_value() if position is None else position
+        self.update_position(current, is_playing)
+
     def update_position(self, seconds: float, is_playing: bool) -> None:
         seconds = min(max(seconds, 0.0), self._duration)
         self._updating = True

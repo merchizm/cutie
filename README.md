@@ -62,6 +62,12 @@ From the repository root:
 python3 main.py
 ```
 
+You can also pass a video file directly from the command line or open videos via your desktop file manager:
+
+```bash
+python3 main.py path/to/video.mp4
+```
+
 After installing from a built package, the app also exposes a `cutie` command.
 
 ## Test
@@ -96,8 +102,7 @@ Linux desktop packaging files live in `packaging/linux/`.
 - AppStream metadata: `packaging/linux/dev.mce.Cutie.metainfo.xml`
 - hicolor icons: `packaging/linux/icons/hicolor/`
 
-Before publishing an installable app package, replace the remaining `TODO`
-metadata and add production screenshots to the AppStream metadata.
+Before publishing to Flathub or distro repositories, add production screenshots to `packaging/linux/dev.mce.Cutie.metainfo.xml`.
 
 ## License
 

@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   backend:
-    name: Backend checks
+    name: Linux & backend checks
     runs-on: ubuntu-latest
 
     steps:
@@ -22,15 +22,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            appstream \
+            desktop-file-utils \
             ffmpeg \
             gir1.2-adw-1 \
+            gir1.2-gstreamer-1.0 \
             gir1.2-gtk-4.0 \
+            gstreamer1.0-plugins-base \
             python3 \
-            python3-gi \
-            python3-cairo
+            python3-cairo \
+            python3-gi
+
+      - name: Validate Linux desktop metadata
+        run: |
+          desktop-file-validate packaging/linux/dev.mce.Cutie.desktop
+          appstreamcli validate --no-net packaging/linux/dev.mce.Cutie.metainfo.xml
 
       - name: Compile Python sources
-        run: python3 -m compileall app tests
+        run: python3 -m compileall app tests main.py
+
+      - name: Verify GTK/GStreamer module imports
+        run: |
+          python3 -c "import app.window, app.widgets.export_dialog, app.widgets.preview_player, app.widgets.trim_timeline, app.widgets.playback_controls"
 
       - name: Run backend tests
         run: python3 -m tests.run_backend

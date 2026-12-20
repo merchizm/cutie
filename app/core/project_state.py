@@ -279,6 +279,8 @@ class ProjectState:
         height: int,
         crop_record: CropRecord | None = None,
     ) -> None:
+        previous_duration = self.working_duration
+        has_timeline_edits = self._has_video_timeline_edits(previous_duration)
         self.working_video_path = path
         self.source_video_path = path
         self.source_duration = max(duration, 0.0)
@@ -296,7 +298,49 @@ class ProjectState:
         self.crop_width = 1.0
         self.crop_height = 1.0
         self.media_pool.append(path)
-        self.load_timeline_from_working_source()
+        if has_timeline_edits:
+            self._rebind_timeline_to_working_source(path)
+        else:
+            self.load_timeline_from_working_source()
+
+    def _has_video_timeline_edits(self, reference_duration: float) -> bool:
+        clips = self.video_track.clips
+        if not clips:
+            return False
+        if len(clips) != 1:
+            return True
+        only = clips[0]
+        if only.timeline_start > 0.001 or only.source_in > 0.001:
+            return True
+        if reference_duration > 0 and abs(only.source_out - reference_duration) > 0.05:
+            return True
+        return False
+
+    def _rebind_timeline_to_working_source(self, path: Path) -> None:
+        max_out = self.working_duration
+        for clip in self.video_track.clips:
+            clip.source_path = path
+            clip.label = path.name
+            if max_out > 0:
+                clip.source_out = min(clip.source_out, max_out)
+                clip.source_in = min(clip.source_in, clip.source_out)
+        self.video_track.clips = [clip for clip in self.video_track.clips if clip.duration > 0]
+        if not self.video_track.clips:
+            self.load_timeline_from_working_source()
+            return
+        valid_groups = {clip.linked_group_id for clip in self.video_track.clips if clip.linked_group_id}
+        for clip in self.original_audio_track.clips:
+            clip.source_path = path
+            if max_out > 0:
+                clip.source_out = min(clip.source_out, max_out)
+                clip.source_in = min(clip.source_in, clip.source_out)
+        self.original_audio_track.clips = [
+            clip
+            for clip in self.original_audio_track.clips
+            if clip.duration > 0 and (clip.linked_group_id is None or clip.linked_group_id in valid_groups)
+        ]
+        self._refresh_duration()
+        self.playhead_time = min(max(self.playhead_time, 0.0), self.duration)
 
     def load_timeline_from_working_source(self) -> None:
         if self.working_video_path is None:
@@ -514,6 +558,8 @@ class ProjectState:
         delta = clip.timeline_end - timeline_end
         for item in self._trim_group(clip):
             item.source_out -= delta
+            if item.track_id == MUSIC_TRACK_ID:
+                item.loop = False
         self._refresh_duration()
         return True
 
@@ -535,6 +581,7 @@ class ProjectState:
         offset = seconds - clip.timeline_start
         if offset <= 0.05 or clip.duration - offset <= 0.05:
             return None
+        split_loop = False if clip.track_id == MUSIC_TRACK_ID else clip.loop
         left = Clip(
             type=clip.type,
             source_path=clip.source_path,
@@ -547,7 +594,7 @@ class ProjectState:
             selected=clip.selected,
             muted=clip.muted,
             color=clip.color,
-            loop=clip.loop,
+            loop=split_loop,
             waveform_path=clip.waveform_path,
             thumbnails=list(clip.thumbnails),
         )
@@ -563,7 +610,7 @@ class ProjectState:
             selected=False,
             muted=clip.muted,
             color=clip.color,
-            loop=clip.loop,
+            loop=split_loop,
             waveform_path=clip.waveform_path,
             thumbnails=list(clip.thumbnails),
         )
@@ -618,17 +665,34 @@ class ProjectState:
 
     def _non_overlapping_start(self, track: Track, clip: Clip, desired_start: float) -> float:
         desired_start = max(desired_start, 0.0)
-        desired_end = desired_start + clip.duration
-        for other in sorted(track.clips, key=lambda item: item.timeline_start):
-            if other.id == clip.id:
-                continue
-            if desired_start < other.timeline_end and desired_end > other.timeline_start:
-                if desired_start < other.timeline_start:
-                    desired_start = max(0.0, other.timeline_start - clip.duration)
-                else:
-                    desired_start = other.timeline_end
-                desired_end = desired_start + clip.duration
-        return desired_start
+        duration = clip.duration
+        others = sorted(
+            (other for other in track.clips if other.id != clip.id),
+            key=lambda item: item.timeline_start,
+        )
+
+        def _find_blocker(start: float) -> Clip | None:
+            end = start + duration
+            for other in others:
+                if start < other.timeline_end - 1e-6 and end > other.timeline_start + 1e-6:
+                    return other
+            return None
+
+        blocker = _find_blocker(desired_start)
+        if blocker is None:
+            return desired_start
+
+        if desired_start < blocker.timeline_start:
+            left_candidate = blocker.timeline_start - duration
+            if left_candidate >= 0.0 and _find_blocker(left_candidate) is None:
+                return left_candidate
+
+        candidate = blocker.timeline_end
+        while True:
+            next_blocker = _find_blocker(candidate)
+            if next_blocker is None:
+                return candidate
+            candidate = next_blocker.timeline_end
 
     def _snap_start(self, clip: Clip, desired_start: float) -> float:
         desired_start = max(desired_start, 0.0)

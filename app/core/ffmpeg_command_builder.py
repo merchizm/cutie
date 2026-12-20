@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import copy
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app.core.project_state import ProjectState
 from app.utils.numbers import even_floor
 from app.utils.timecode import seconds_to_timecode
+
+_WEBM_AUDIO_CODECS = {"libopus", "opus", "libvorbis", "vorbis"}
 
 
 @dataclass(frozen=True)
@@ -15,6 +17,7 @@ class TimelineAudioClip:
     path: Path
     timeline_start: float
     source_in: float = 0.0
+    duration: float | None = None
     loop: bool = True
 
 
@@ -74,9 +77,9 @@ class FilterGraphBuilder:
             f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[{label}]"
         )
 
-    def add_concat(self, labels: str, count: int, with_audio: bool) -> None:
+    def add_concat(self, labels: str, count: int, with_audio: bool, audio_out_label: str = "aout") -> None:
         if with_audio:
-            self._parts.append(f"{labels}concat=n={count}:v=1:a=1[vcat][aout]")
+            self._parts.append(f"{labels}concat=n={count}:v=1:a=1[vcat][{audio_out_label}]")
         else:
             self._parts.append(f"{labels}concat=n={count}:v=1:a=0[vcat]")
 
@@ -127,79 +130,107 @@ def write_concat_manifest(settings: ExportSettings, manifest_path: Path) -> None
     manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _resolve_replacement_clips(settings: ExportSettings) -> tuple[TimelineAudioClip, ...]:
+    if settings.replacement_audio_clips:
+        return settings.replacement_audio_clips
+    if settings.replacement_audio_path is not None:
+        return (
+            TimelineAudioClip(
+                settings.replacement_audio_path,
+                settings.audio_timeline_start,
+                loop=settings.loop_audio,
+            ),
+        )
+    return ()
+
+
 def _build_ffmpeg_command(
     settings: ExportSettings,
     pass_number: int | None = None,
     passlog_path: Path | None = None,
 ) -> list[str]:
+    effective_settings = replace(settings, audio_mode="mute") if pass_number == 1 else settings
+    audio_mode = effective_settings.audio_mode
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-nostdin"]
-    has_segments = _needs_complex_video_filter(settings)
-    video_filter = None
+    has_segments = _needs_complex_video_filter(effective_settings)
+    video_filter = _build_video_filter(effective_settings)
 
-    if settings.trim_start > 0 and not has_segments:
-        command.extend(["-ss", seconds_to_timecode(settings.trim_start)])
-    if settings.trim_end is not None and settings.trim_end > settings.trim_start and not has_segments:
-        command.extend(["-to", seconds_to_timecode(settings.trim_end)])
+    if effective_settings.trim_start > 0 and not has_segments:
+        command.extend(["-ss", seconds_to_timecode(effective_settings.trim_start)])
+    if (
+        effective_settings.trim_end is not None
+        and effective_settings.trim_end > effective_settings.trim_start
+        and not has_segments
+    ):
+        command.extend(["-to", seconds_to_timecode(effective_settings.trim_end)])
 
-    command.extend(["-i", str(settings.input_path)])
+    command.extend(["-i", str(effective_settings.input_path)])
 
-    if settings.audio_mode == "replace":
-        replacement_clips = settings.replacement_audio_clips
-        if not replacement_clips and settings.replacement_audio_path is not None:
-            replacement_clips = (
-                TimelineAudioClip(
-                    settings.replacement_audio_path,
-                    settings.audio_timeline_start,
-                    loop=settings.loop_audio,
-                ),
-            )
+    replacement_clips: tuple[TimelineAudioClip, ...] = ()
+    uses_audio_mix = False
+    if audio_mode in {"replace", "mix"}:
+        replacement_clips = _resolve_replacement_clips(effective_settings)
         if not replacement_clips:
-            raise ValueError("replacement_audio_path is required when audio_mode is replace")
+            raise ValueError(f"replacement_audio_path is required when audio_mode is {audio_mode}")
+        uses_audio_mix = audio_mode == "mix" or len(replacement_clips) > 1
         for clip in replacement_clips:
-            if clip.timeline_start > 0:
+            if not uses_audio_mix and clip.timeline_start > 0:
                 command.extend(["-itsoffset", seconds_to_timecode(clip.timeline_start)])
             if clip.loop:
                 command.extend(["-stream_loop", "-1"])
             if clip.source_in > 0:
                 command.extend(["-ss", seconds_to_timecode(clip.source_in)])
+            if not clip.loop and clip.duration is not None and clip.duration > 0:
+                command.extend(["-t", seconds_to_timecode(clip.duration)])
             command.extend(["-i", str(clip.path)])
 
+    complex_video_mapped = False
     if has_segments:
-        command.extend(["-filter_complex", _build_segment_filter(settings)])
-    elif settings.audio_mode == "replace" and len(settings.replacement_audio_clips) > 1:
-        command.extend(["-filter_complex", _build_audio_mix_filter(len(settings.replacement_audio_clips))])
+        command.extend(["-filter_complex", _build_segment_filter(effective_settings, replacement_clips)])
+        complex_video_mapped = True
+    elif uses_audio_mix:
+        original_label = "[0:a:0]" if audio_mode == "mix" else None
+        mix_filter = _build_audio_mix_filter(replacement_clips, original_audio_label=original_label)
+        if video_filter:
+            command.extend(["-filter_complex", f"[0:v:0]{video_filter}[vout];{mix_filter}"])
+            complex_video_mapped = True
+        else:
+            command.extend(["-filter_complex", mix_filter])
     else:
-        video_filter = _build_video_filter(settings)
         if video_filter:
             command.extend(["-vf", video_filter])
 
-    if _can_stream_copy(settings, has_segments, video_filter):
-        command.extend(_format_stream_copy_args(settings.audio_mode))
-        command.extend(["-progress", "pipe:1", str(settings.output_path)])
+    if pass_number is None and _can_stream_copy(effective_settings, has_segments, video_filter):
+        command.extend(_format_stream_copy_args(audio_mode))
+        command.extend(["-progress", "pipe:1", str(effective_settings.output_path)])
         return command
 
     if has_segments:
         command.extend(["-map", "[vout]"])
-        if settings.audio_mode == "keep":
+        if audio_mode == "keep":
             command.extend(["-map", "[aout]"])
-        elif settings.audio_mode == "replace":
-            if len(settings.replacement_audio_clips) > 1:
+        elif audio_mode == "mix":
+            command.extend(["-map", "[mixout]", "-shortest"])
+        elif audio_mode == "replace":
+            if uses_audio_mix:
                 command.extend(["-map", "[mixout]", "-shortest"])
             else:
                 command.extend(["-map", "1:a:0", "-shortest"])
-    elif settings.audio_mode == "replace" and len(settings.replacement_audio_clips) > 1:
-        command.extend(["-map", "0:v:0", "-map", "[mixout]", "-shortest"])
+    elif uses_audio_mix:
+        video_map = "[vout]" if complex_video_mapped else "0:v:0"
+        command.extend(["-map", video_map, "-map", "[mixout]", "-shortest"])
+
     command.extend(
         _format_video_args(
-            settings.format_name,
-            settings.video_crf,
-            settings.video_encoder,
-            settings.video_preset,
-            settings.target_video_bitrate_kbps,
+            effective_settings.format_name,
+            effective_settings.video_crf,
+            effective_settings.video_encoder,
+            effective_settings.video_preset,
+            effective_settings.target_video_bitrate_kbps,
         )
     )
-    if settings.framerate:
-        command.extend(["-r", str(settings.framerate)])
+    if effective_settings.framerate:
+        command.extend(["-r", str(effective_settings.framerate)])
     if pass_number is not None:
         if passlog_path is None:
             raise ValueError("passlog_path is required for two-pass export")
@@ -209,21 +240,38 @@ def _build_ffmpeg_command(
         command.extend(["-an", "-f", "null", "-progress", "pipe:1", os.devnull])
         return command
 
-    if settings.audio_mode == "mute":
+    if audio_mode == "mute":
         command.append("-an")
-    elif (
-        settings.audio_mode == "replace"
-        and not has_segments
-        and len(settings.replacement_audio_clips) <= 1
-    ):
+    elif audio_mode == "replace" and not has_segments and not uses_audio_mix:
         command.extend(["-map", "0:v:0", "-map", "1:a:0", "-shortest"])
-        command.extend(_format_audio_args(settings.format_name, replacement=True, codec=settings.audio_codec, bitrate_kbps=settings.audio_bitrate_kbps))
-    elif settings.audio_mode == "replace":
-        command.extend(_format_audio_args(settings.format_name, replacement=True, codec=settings.audio_codec, bitrate_kbps=settings.audio_bitrate_kbps))
+        command.extend(
+            _format_audio_args(
+                effective_settings.format_name,
+                replacement=True,
+                codec=effective_settings.audio_codec,
+                bitrate_kbps=effective_settings.audio_bitrate_kbps,
+            )
+        )
+    elif audio_mode in {"replace", "mix"}:
+        command.extend(
+            _format_audio_args(
+                effective_settings.format_name,
+                replacement=True,
+                codec=effective_settings.audio_codec,
+                bitrate_kbps=effective_settings.audio_bitrate_kbps,
+            )
+        )
     else:
-        command.extend(_format_audio_args(settings.format_name, replacement=False, codec=settings.audio_codec, bitrate_kbps=settings.audio_bitrate_kbps))
+        command.extend(
+            _format_audio_args(
+                effective_settings.format_name,
+                replacement=False,
+                codec=effective_settings.audio_codec,
+                bitrate_kbps=effective_settings.audio_bitrate_kbps,
+            )
+        )
 
-    command.extend(["-progress", "pipe:1", str(settings.output_path)])
+    command.extend(["-progress", "pipe:1", str(effective_settings.output_path)])
     return command
 
 
@@ -231,7 +279,7 @@ def export_settings_from_project(
     state: ProjectState,
     output_path: Path,
     format_name: str,
-    video_crf: int,
+    video_crf: int | None,
     output_width: int | None,
     output_height: int | None,
     audio_mode: str,
@@ -246,30 +294,52 @@ def export_settings_from_project(
     if state.source_video_path is None:
         raise ValueError("No source video loaded")
 
-    audio_clips = tuple(
-        TimelineAudioClip(
-            clip.path,
-            clip.timeline_start,
-            clip.source_in,
-            loop_timeline_audio and clip.loop,
-        )
-        for clip in state.active_audio_clips()
-    )
-    audio_clip = state.active_audio_clip()
-    replacement_audio = audio_clip.path if audio_mode == "timeline" and audio_clip else None
-    resolved_audio_mode = "replace" if audio_mode == "timeline" and audio_clips else audio_mode
-    if resolved_audio_mode == "timeline":
-        resolved_audio_mode = "mute"
-    if resolved_audio_mode == "keep" and (not state.original_audio_enabled or state.original_audio_track.muted):
-        resolved_audio_mode = "mute"
     video_clips = sorted(state.active_video_segments(), key=lambda item: item.timeline_start)
     if not video_clips:
         raise ValueError("No video clips remain on the timeline")
     video_segments = tuple((clip.source_in, clip.source_out) for clip in video_clips)
     video_segment_timeline_starts = tuple(clip.timeline_start for clip in video_clips)
     segment_audio_muted = tuple(_linked_audio_muted(state, clip) for clip in video_clips)
-    if resolved_audio_mode == "keep" and len(video_clips) == 1 and segment_audio_muted[0]:
+
+    can_keep_original = (
+        state.source_has_audio
+        and state.original_audio_enabled
+        and not state.original_audio_track.muted
+        and not (len(video_clips) == 1 and segment_audio_muted[0])
+    )
+
+    audio_clips = tuple(
+        TimelineAudioClip(
+            clip.path,
+            clip.timeline_start,
+            clip.source_in,
+            clip.duration if clip.duration > 0 else None,
+            loop_timeline_audio and clip.loop,
+        )
+        for clip in state.active_audio_clips()
+    )
+    audio_clip = state.active_audio_clip()
+
+    if audio_mode == "mute":
         resolved_audio_mode = "mute"
+    elif audio_mode == "keep":
+        resolved_audio_mode = "keep" if can_keep_original else "mute"
+    elif audio_mode == "replace":
+        resolved_audio_mode = "replace" if audio_clips else "mute"
+    elif audio_mode in {"mix", "timeline"}:
+        if audio_clips and can_keep_original:
+            resolved_audio_mode = "mix"
+        elif audio_clips:
+            resolved_audio_mode = "replace"
+        elif audio_mode == "mix" and can_keep_original:
+            resolved_audio_mode = "keep"
+        else:
+            resolved_audio_mode = "mute"
+    else:
+        resolved_audio_mode = audio_mode
+
+    uses_timeline_audio = resolved_audio_mode in {"replace", "mix"}
+    replacement_audio = audio_clip.path if uses_timeline_audio and audio_clip else None
 
     return ExportSettings(
         input_path=state.working_video_path or state.source_video_path,
@@ -278,7 +348,7 @@ def export_settings_from_project(
         trim_end=video_segments[0][1] if len(video_segments) == 1 else state.trim_end,
         audio_mode=resolved_audio_mode,
         replacement_audio_path=replacement_audio,
-        replacement_audio_clips=audio_clips if resolved_audio_mode == "replace" else (),
+        replacement_audio_clips=audio_clips if uses_timeline_audio else (),
         format_name=format_name,
         video_crf=video_crf,
         video_encoder=video_encoder,
@@ -310,15 +380,15 @@ def project_state_for_export(
     export_state = copy.deepcopy(state)
     export_state.output_width = output_width
     export_state.output_height = output_height
-    if audio_mode == "mute":
+    if audio_mode in {"mute", "replace"}:
         export_state.original_audio_enabled = False
-    elif audio_mode == "keep":
-        export_state.original_audio_enabled = True
+    elif audio_mode in {"keep", "mix"}:
+        export_state.original_audio_enabled = export_state.source_has_audio
     export_state.original_audio_track.muted = not export_state.original_audio_enabled
     for clip in export_state.original_audio_track.clips:
         clip.muted = not export_state.original_audio_enabled
     for clip in export_state.audio_clips:
-        clip.loop = loop_timeline_audio
+        clip.loop = loop_timeline_audio and clip.loop
     return export_state
 
 
@@ -386,7 +456,10 @@ def _format_audio_args(
     codec: str | None = None,
     bitrate_kbps: int | None = None,
 ) -> list[str]:
-    resolved_codec = codec or ("libopus" if format_name == "webm" else "aac")
+    if format_name == "webm":
+        resolved_codec = codec if codec in _WEBM_AUDIO_CODECS else "libopus"
+    else:
+        resolved_codec = codec or "aac"
     bitrate = f"{bitrate_kbps or (192 if replacement else 128)}k"
     return ["-c:a", resolved_codec, "-b:a", bitrate]
 
@@ -417,8 +490,24 @@ def _build_concat_demuxer_command(settings: ExportSettings, manifest_path: Path)
     return command
 
 
-def _can_stream_copy(settings: ExportSettings, has_segments: bool, video_filter: str | None) -> bool:
+def _has_reencode_overrides(settings: ExportSettings) -> bool:
     if settings.target_video_bitrate_kbps:
+        return True
+    if settings.framerate:
+        return True
+    if settings.video_encoder != "libx264" or settings.video_preset != "medium":
+        return True
+    if settings.video_crf not in (None, 23):
+        return True
+    if settings.audio_mode == "keep" and (
+        settings.audio_codec is not None or settings.audio_bitrate_kbps is not None
+    ):
+        return True
+    return False
+
+
+def _can_stream_copy(settings: ExportSettings, has_segments: bool, video_filter: str | None) -> bool:
+    if _has_reencode_overrides(settings):
         return False
     if has_segments or video_filter:
         return False
@@ -426,6 +515,8 @@ def _can_stream_copy(settings: ExportSettings, has_segments: bool, video_filter:
         return False
     if settings.replacement_audio_path is not None or settings.replacement_audio_clips:
         return False
+    if settings.format_name == "webm":
+        return settings.input_path.suffix.lower().lstrip(".") == "webm"
     if settings.format_name == "mkv":
         return True
     return settings.input_path.suffix.lower().lstrip(".") == settings.format_name
@@ -436,7 +527,7 @@ def _can_concat_demuxer_copy(settings: ExportSettings) -> bool:
         return False
     if settings.crop or settings.output_width or settings.output_height or settings.width:
         return False
-    if settings.target_video_bitrate_kbps:
+    if _has_reencode_overrides(settings):
         return False
     if settings.audio_mode not in {"keep", "mute"}:
         return False
@@ -457,6 +548,8 @@ def _can_concat_demuxer_copy(settings: ExportSettings) -> bool:
         if abs(timeline_start - current) > 0.001:
             return False
         current += end - start
+    if settings.format_name == "webm":
+        return settings.input_path.suffix.lower().lstrip(".") == "webm"
     if settings.format_name == "mkv":
         return True
     return settings.input_path.suffix.lower().lstrip(".") == settings.format_name
@@ -474,9 +567,28 @@ def _needs_two_pass(settings: ExportSettings) -> bool:
     )
 
 
-def _build_audio_mix_filter(input_count: int) -> str:
-    labels = "".join(f"[{index}:a:0]" for index in range(1, input_count + 1))
-    return f"{labels}amix=inputs={input_count}:duration=longest:dropout_transition=0[mixout]"
+def _build_audio_mix_filter(
+    clips: tuple[TimelineAudioClip, ...],
+    original_audio_label: str | None = None,
+) -> str:
+    parts: list[str] = []
+    mix_inputs: list[str] = []
+    if original_audio_label is not None:
+        mix_inputs.append(original_audio_label)
+    for index, clip in enumerate(clips, start=1):
+        delay_ms = int(round(max(clip.timeline_start, 0.0) * 1000))
+        if delay_ms > 0:
+            delayed_label = f"adelay{index}"
+            parts.append(f"[{index}:a:0]adelay={delay_ms}:all=1[{delayed_label}]")
+            mix_inputs.append(f"[{delayed_label}]")
+        else:
+            mix_inputs.append(f"[{index}:a:0]")
+    duration_mode = "first" if original_audio_label is not None else "longest"
+    parts.append(
+        f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:"
+        f"duration={duration_mode}:dropout_transition=0[mixout]"
+    )
+    return ";".join(parts)
 
 
 def _needs_complex_video_filter(settings: ExportSettings) -> bool:
@@ -501,7 +613,12 @@ def _build_video_filter(settings: ExportSettings) -> str | None:
     return ",".join(filters) if filters else None
 
 
-def _build_segment_filter(settings: ExportSettings) -> str:
+def _build_segment_filter(
+    settings: ExportSettings,
+    replacement_clips: tuple[TimelineAudioClip, ...] | None = None,
+) -> str:
+    clips = replacement_clips if replacement_clips is not None else _resolve_replacement_clips(settings)
+    include_original_audio = settings.audio_mode in {"keep", "mix"}
     graph = FilterGraphBuilder()
     video_labels: list[str] = []
     audio_labels: list[str] = []
@@ -517,14 +634,14 @@ def _build_segment_filter(settings: ExportSettings) -> str:
             gap_video_label = f"gapv{index}"
             graph.add_gap_video(gap_video_label, settings.source_width, settings.source_height, gap)
             video_labels.append(f"[{gap_video_label}]")
-            if settings.audio_mode == "keep":
+            if include_original_audio:
                 gap_audio_label = f"gapa{index}"
                 graph.add_gap_audio(gap_audio_label, gap)
                 audio_labels.append(f"[{gap_audio_label}]")
         video_label = f"v{index}"
         graph.add_video_trim(video_label, start, end)
         video_labels.append(f"[{video_label}]")
-        if settings.audio_mode == "keep":
+        if include_original_audio:
             audio_label = f"a{index}"
             audio_muted = (
                 settings.video_segment_audio_muted[index]
@@ -539,11 +656,13 @@ def _build_segment_filter(settings: ExportSettings) -> str:
             audio_labels.append(f"[{audio_label}]")
         current_time = timeline_start + max(end - start, 0.0)
 
-    if settings.audio_mode == "keep":
+    if include_original_audio:
+        concat_audio_label = "acat" if settings.audio_mode == "mix" else "aout"
         graph.add_concat(
             "".join(label for pair in zip(video_labels, audio_labels, strict=True) for label in pair),
             len(video_labels),
             with_audio=True,
+            audio_out_label=concat_audio_label,
         )
         video_input = "[vcat]"
     else:
@@ -552,8 +671,10 @@ def _build_segment_filter(settings: ExportSettings) -> str:
 
     video_filter = _build_video_filter(settings)
     graph.add_video_output(video_input, video_filter)
-    if settings.audio_mode == "replace" and len(settings.replacement_audio_clips) > 1:
-        graph.add_raw(_build_audio_mix_filter(len(settings.replacement_audio_clips)))
+    if settings.audio_mode == "mix":
+        graph.add_raw(_build_audio_mix_filter(clips, original_audio_label="[acat]"))
+    elif settings.audio_mode == "replace" and len(clips) > 1:
+        graph.add_raw(_build_audio_mix_filter(clips))
     return graph.build()
 
 

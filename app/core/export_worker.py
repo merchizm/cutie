@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import logging
 import subprocess
-import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import IO
+from uuid import uuid4
 
 from app.core.ffmpeg_command_builder import ExportSettings, build_ffmpeg_commands
 from app.core.ffmpeg_errors import summarize_ffmpeg_stderr
+from app.utils.paths import app_temp_dir
 
 
 ProgressCallback = Callable[[float], None]
@@ -45,11 +47,21 @@ class ExportWorker:
         if process and process.poll() is None:
             process.terminate()
 
+    def wait(self, timeout: float = 2.0) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        with self._lock:
+            process = self._process
+        if process and process.poll() is None:
+            process.kill()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+
     def _run(self) -> None:
-        temp_dir = Path(tempfile.gettempdir()) / "cutie"
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        passlog_path = temp_dir / f"ffmpeg-pass-{threading.get_ident()}"
-        concat_manifest_path = temp_dir / f"concat-{threading.get_ident()}.ffconcat"
+        temp_dir = app_temp_dir()
+        run_id = uuid4().hex
+        passlog_path = temp_dir / f"ffmpeg-pass-{run_id}"
+        concat_manifest_path = temp_dir / f"concat-{run_id}.ffconcat"
         try:
             commands = build_ffmpeg_commands(
                 self.settings,
@@ -74,6 +86,7 @@ class ExportWorker:
         self.on_done(True, "Export finished.")
 
     def _run_command(self, command: list[str], command_index: int, total_commands: int) -> tuple[bool, str]:
+        writes_output = bool(command) and command[-1] == str(self.settings.output_path)
         try:
             process = subprocess.Popen(
                 command,
@@ -91,44 +104,90 @@ class ExportWorker:
             logger.exception("Failed to start export process.")
             return False, str(exc)
 
+        timed_out = threading.Event()
+        stderr_chunks: list[str] = []
+
+        def _drain_stderr(pipe: IO[str]) -> None:
+            try:
+                for chunk in pipe:
+                    stderr_chunks.append(chunk)
+            except ValueError:
+                pass
+
+        def _on_timeout() -> None:
+            timed_out.set()
+            if process.poll() is None:
+                logger.warning("Export command timed out: %s", self.settings.output_path)
+                process.kill()
+
         assert process.stdout is not None
-        for line in process.stdout:
-            if self._cancelled.is_set():
-                break
-            key, _, value = line.strip().partition("=")
-            if key == "out_time_ms":
-                try:
-                    seconds = int(value) / 1_000_000
-                except ValueError:
-                    continue
-                self._emit_progress(seconds, command_index, total_commands)
-            elif key == "out_time":
-                seconds = _parse_ffmpeg_time(value)
-                self._emit_progress(seconds, command_index, total_commands)
+        assert process.stderr is not None
+        stderr_thread = threading.Thread(target=_drain_stderr, args=(process.stderr,), daemon=True)
+        stderr_thread.start()
+        watchdog = threading.Timer(FFMPEG_EXPORT_TIMEOUT_SECONDS, _on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
 
         try:
-            _, stderr = process.communicate(timeout=FFMPEG_EXPORT_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            logger.warning("Export command timed out: %s", self.settings.output_path)
-            process.kill()
-            process.communicate()
-            return False, "Export timed out."
+            for line in process.stdout:
+                if self._cancelled.is_set() or timed_out.is_set():
+                    break
+                key, _, value = line.strip().partition("=")
+                if key == "out_time_ms":
+                    try:
+                        seconds = max(0.0, int(value) / 1_000_000)
+                    except ValueError:
+                        continue
+                    self._emit_progress(seconds, command_index, total_commands)
+                elif key == "out_time":
+                    seconds = max(0.0, _parse_ffmpeg_time(value))
+                    self._emit_progress(seconds, command_index, total_commands)
+
+            if self._cancelled.is_set() and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+            process.wait()
+            stderr_thread.join(timeout=2.0)
         finally:
+            watchdog.cancel()
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
             with self._lock:
                 if self._process is process:
                     self._process = None
+
+        stderr = "".join(stderr_chunks)
+        if timed_out.is_set():
+            if writes_output:
+                self._cleanup_partial_output()
+            return False, "Export timed out."
         if self._cancelled.is_set():
+            if writes_output:
+                self._cleanup_partial_output()
             return False, "Export cancelled."
         if process.returncode == 0:
             return True, "Export pass finished."
+        if writes_output:
+            self._cleanup_partial_output()
         message = summarize_ffmpeg_stderr(stderr, "Export failed.")
         logger.warning("Export failed for %s: %s\n%s", self.settings.output_path, message, stderr.strip())
         return False, message
 
     def _emit_progress(self, seconds: float, command_index: int, total_commands: int) -> None:
-        pass_fraction = min(seconds / self.expected_duration, 1.0)
+        pass_fraction = min(max(seconds, 0.0) / self.expected_duration, 1.0)
         overall = (command_index + pass_fraction) / max(total_commands, 1)
-        self.on_progress(min(overall, 1.0))
+        self.on_progress(min(max(overall, 0.0), 1.0))
+
+    def _cleanup_partial_output(self) -> None:
+        try:
+            self.settings.output_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Failed to remove partial export file: %s", self.settings.output_path)
 
     def _cleanup_passlog(self, passlog_path: Path) -> None:
         for path in passlog_path.parent.glob(f"{passlog_path.name}*"):

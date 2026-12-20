@@ -21,10 +21,15 @@ class PreviewPlayer(Gtk.Box):
         self.set_halign(Gtk.Align.CENTER)
         self.set_valign(Gtk.Align.CENTER)
 
+        self._source_duration = 0.0
         self._duration = 0.0
+        self._timeline_position = 0.0
         self._source_width = 0
         self._source_height = 0
         self._is_playing = False
+        self._in_gap = False
+        self._gap_last_monotonic = 0.0
+        self._pending_seek_target: float | None = None
         self._crop_enabled = False
         self._crop = [0.0, 0.0, 1.0, 1.0]
         self._applied_crop_enabled = False
@@ -33,9 +38,11 @@ class PreviewPlayer(Gtk.Box):
         self._drag_mode: str | None = None
         self._drag_origin: tuple[float, float] = (0.0, 0.0)
         self._drag_crop = self._crop.copy()
+        self._video_segments: list[object] = []
+        self._original_audio_clips: list[object] = []
+        self._original_audio_enabled = True
         self._timeline_audio_clips: list[object] = []
-        self._active_audio_clip_id: str | None = None
-        self._audio_player: Gst.Element | None = None
+        self._audio_players: dict[str, Gst.Element] = {}
         self.on_position_changed: Callable[[float, bool], None] | None = None
         self.on_crop_changed: Callable[[bool, float, float, float, float], None] | None = None
         self.on_crop_mode_changed: Callable[[bool], None] | None = None
@@ -114,15 +121,54 @@ class PreviewPlayer(Gtk.Box):
         self.append(self._aspect_frame)
         self._hide_builtin_video_controls()
 
-        GLib.timeout_add(100, self._refresh_position)
+        self._timer_id: int | None = GLib.timeout_add(80, self._refresh_position)
+
+    def cleanup(self) -> None:
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        stream = self.video.get_media_stream()
+        if stream is not None:
+            stream.pause()
+        self._is_playing = False
+        self._stop_timeline_audio()
 
     def load_file(self, path: str, duration: float) -> None:
-        self._duration = max(duration, 0.0)
+        self._source_duration = max(duration, 0.0)
+        self._duration = self._source_duration
+        self._timeline_position = 0.0
         self._is_playing = False
+        self._in_gap = False
+        self._pending_seek_target = None
         self._stop_timeline_audio()
         self.video.set_file(Gio.File.new_for_path(path))
         GLib.idle_add(self._hide_builtin_video_controls)
-        self._emit_position()
+        self._emit_position(0.0)
+
+    def set_timeline_segments(
+        self,
+        video_segments: list[object],
+        original_audio_clips: list[object],
+        timeline_duration: float,
+    ) -> None:
+        self._video_segments = sorted(
+            (seg for seg in video_segments if float(getattr(seg, "duration", 0.0)) > 0),
+            key=lambda seg: float(getattr(seg, "timeline_start", 0.0)),
+        )
+        self._original_audio_clips = list(original_audio_clips)
+        self._duration = max(float(timeline_duration), 0.0)
+        self._timeline_position = min(max(self._timeline_position, 0.0), self._duration)
+        self._apply_stream_mute(self._timeline_position)
+        if not self._is_playing:
+            seg = self._segment_at(self._timeline_position)
+            stream = self.video.get_media_stream()
+            if seg is not None and stream is not None:
+                source_target = float(getattr(seg, "source_in", 0.0)) + (
+                    self._timeline_position - float(getattr(seg, "timeline_start", 0.0))
+                )
+                raw = self._raw_stream_position()
+                if abs(raw - source_target) > 0.08:
+                    self._seek_stream(stream, source_target)
 
     def set_source_size(self, width: int, height: int) -> None:
         self._source_width = max(width, 0)
@@ -133,14 +179,15 @@ class PreviewPlayer(Gtk.Box):
 
     def play(self) -> None:
         stream = self.video.get_media_stream()
-        if stream is None:
+        if stream is None or self._duration <= 0:
             return
-        position = self.get_position()
-        if self._duration and position >= self._duration - 0.05:
-            self._seek_stream(stream, 0.0)
+        position = self._timeline_position
+        if position >= self._duration - 0.05:
             position = 0.0
-        stream.play()
+            self._timeline_position = 0.0
         self._is_playing = True
+        self._position_video_for_timeline(stream, position, start_playing=True)
+        self._apply_stream_mute(position)
         self._sync_timeline_audio(position)
         self._emit_position(position)
 
@@ -149,8 +196,9 @@ class PreviewPlayer(Gtk.Box):
         if stream is not None:
             stream.pause()
         self._is_playing = False
+        self._in_gap = False
         self._pause_timeline_audio()
-        self._emit_position()
+        self._emit_position(self._timeline_position)
 
     def toggle_playback(self) -> None:
         if self._is_playing:
@@ -159,20 +207,17 @@ class PreviewPlayer(Gtk.Box):
             self.play()
 
     def seek(self, seconds: float) -> None:
-        stream = self.video.get_media_stream()
-        if stream is None:
-            return
         seconds = min(max(seconds, 0.0), self._duration)
-        self._seek_stream(stream, seconds)
+        self._timeline_position = seconds
+        stream = self.video.get_media_stream()
+        if stream is not None:
+            self._position_video_for_timeline(stream, seconds, start_playing=self._is_playing)
+            self._apply_stream_mute(seconds)
         self._sync_timeline_audio(seconds)
         self._emit_position(seconds)
 
     def get_position(self) -> float:
-        stream = self.video.get_media_stream()
-        if stream is None:
-            return 0.0
-        timestamp = stream.get_timestamp()
-        return max(timestamp / 1_000_000, 0.0) if timestamp >= 0 else 0.0
+        return self._timeline_position
 
     def get_duration(self) -> float:
         return self._duration
@@ -180,28 +225,171 @@ class PreviewPlayer(Gtk.Box):
     def is_playing(self) -> bool:
         return self._is_playing
 
-    def _refresh_position(self) -> bool:
-        if self._duration:
-            current = self.get_position()
-            if current >= self._duration - 0.05 and self._is_playing:
-                self._finish_playback(current)
-            elif self._is_playing:
-                self._sync_timeline_audio(current)
-                self._emit_position(current)
+    def _raw_stream_position(self) -> float:
+        stream = self.video.get_media_stream()
+        if stream is None:
+            return 0.0
+        timestamp = stream.get_timestamp()
+        return max(timestamp / 1_000_000, 0.0) if timestamp >= 0 else 0.0
+
+    def _position_video_for_timeline(
+        self,
+        stream: Gtk.MediaStream,
+        timeline_pos: float,
+        start_playing: bool,
+    ) -> None:
+        if not self._video_segments:
+            self._in_gap = False
+            self._seek_stream(stream, timeline_pos)
+            if start_playing:
+                stream.play()
+            return
+        seg = self._segment_at(timeline_pos)
+        if seg is not None:
+            self._in_gap = False
+            source_sec = float(getattr(seg, "source_in", 0.0)) + (
+                timeline_pos - float(getattr(seg, "timeline_start", 0.0))
+            )
+            self._seek_stream(stream, source_sec)
+            if start_playing:
+                stream.play()
             else:
-                self._emit_position(current)
+                stream.pause()
+        else:
+            self._in_gap = True
+            self._gap_last_monotonic = GLib.get_monotonic_time() / 1_000_000
+            stream.pause()
+            next_seg = self._next_segment_after(timeline_pos)
+            if next_seg is not None:
+                self._seek_stream(stream, float(getattr(next_seg, "source_in", 0.0)))
+
+    def _refresh_position(self) -> bool:
+        if self._duration <= 0:
+            return True
+        self._apply_stream_mute(self._timeline_position)
+        if not self._is_playing:
+            return True
+
+        stream = self.video.get_media_stream()
+        if stream is None:
+            return True
+
+        if not self._video_segments:
+            current = self._raw_stream_position()
+            self._timeline_position = min(current, self._duration)
+            if current >= self._duration - 0.05:
+                self._finish_playback(self._duration)
+            else:
+                self._sync_timeline_audio(self._timeline_position)
+                self._emit_position(self._timeline_position)
+            return True
+
+        if self._in_gap:
+            now = GLib.get_monotonic_time() / 1_000_000
+            elapsed = max(now - self._gap_last_monotonic, 0.0)
+            self._gap_last_monotonic = now
+            self._timeline_position = min(self._timeline_position + elapsed, self._duration)
+            if self._timeline_position >= self._duration - 0.03:
+                self._finish_playback(self._duration)
+                return True
+            seg = self._segment_at(self._timeline_position)
+            if seg is not None:
+                self._in_gap = False
+                source_sec = float(getattr(seg, "source_in", 0.0)) + (
+                    self._timeline_position - float(getattr(seg, "timeline_start", 0.0))
+                )
+                self._seek_stream(stream, source_sec)
+                stream.play()
+                self._apply_stream_mute(self._timeline_position)
+            self._sync_timeline_audio(self._timeline_position)
+            self._emit_position(self._timeline_position)
+            return True
+
+        seg = self._segment_at(self._timeline_position)
+        if seg is None:
+            self._in_gap = True
+            self._gap_last_monotonic = GLib.get_monotonic_time() / 1_000_000
+            stream.pause()
+            return True
+
+        seg_in = float(getattr(seg, "source_in", 0.0))
+        seg_out = float(getattr(seg, "source_out", 0.0))
+        seg_t_start = float(getattr(seg, "timeline_start", 0.0))
+        seg_t_end = float(getattr(seg, "timeline_end", 0.0))
+        raw = self._raw_stream_position()
+
+        if self._pending_seek_target is not None:
+            if abs(raw - self._pending_seek_target) <= 0.25:
+                self._pending_seek_target = None
+            else:
+                return True
+
+        if raw >= seg_out - 0.04 or stream.get_ended():
+            next_seg = self._next_segment_after(seg_t_end - 0.02)
+            if next_seg is not None:
+                next_t_start = float(getattr(next_seg, "timeline_start", 0.0))
+                next_in = float(getattr(next_seg, "source_in", 0.0))
+                if next_t_start <= seg_t_end + 0.04:
+                    self._timeline_position = next_t_start
+                    self._seek_stream(stream, next_in)
+                    stream.play()
+                else:
+                    self._in_gap = True
+                    self._timeline_position = seg_t_end
+                    self._gap_last_monotonic = GLib.get_monotonic_time() / 1_000_000
+                    stream.pause()
+                self._apply_stream_mute(self._timeline_position)
+                self._sync_timeline_audio(self._timeline_position)
+                self._emit_position(self._timeline_position)
+                return True
+            if self._duration > seg_t_end + 0.05:
+                self._in_gap = True
+                self._timeline_position = seg_t_end
+                self._gap_last_monotonic = GLib.get_monotonic_time() / 1_000_000
+                stream.pause()
+                self._apply_stream_mute(self._timeline_position)
+                self._sync_timeline_audio(self._timeline_position)
+                self._emit_position(self._timeline_position)
+                return True
+            self._finish_playback(self._duration)
+            return True
+
+        if seg_in - 0.15 <= raw <= seg_out + 0.15:
+            mapped = seg_t_start + (raw - seg_in)
+            self._timeline_position = min(max(mapped, seg_t_start), seg_t_end)
+        self._sync_timeline_audio(self._timeline_position)
+        self._emit_position(self._timeline_position)
         return True
+
+    def _segment_at(self, timeline_pos: float) -> object | None:
+        for seg in self._video_segments:
+            t_start = float(getattr(seg, "timeline_start", 0.0))
+            t_end = float(getattr(seg, "timeline_end", 0.0))
+            if t_start <= timeline_pos < t_end:
+                return seg
+        return None
+
+    def _next_segment_after(self, timeline_pos: float) -> object | None:
+        for seg in self._video_segments:
+            t_start = float(getattr(seg, "timeline_start", 0.0))
+            if t_start > timeline_pos + 1e-4:
+                return seg
+        return None
 
     def _finish_playback(self, position: float) -> None:
         stream = self.video.get_media_stream()
         if stream is not None:
             stream.pause()
         self._is_playing = False
-        self._sync_timeline_audio(0.0)
-        self._emit_position(min(position, self._duration))
+        self._in_gap = False
+        self._timeline_position = min(position, self._duration)
+        self._pause_timeline_audio()
+        self._emit_position(self._timeline_position)
 
     def _seek_stream(self, stream: Gtk.MediaStream, seconds: float) -> None:
-        stream.seek(int(seconds * 1_000_000))
+        target = max(seconds, 0.0)
+        self._pending_seek_target = target
+        stream.seek(int(target * 1_000_000))
 
     def _hide_builtin_video_controls(self) -> bool:
         self._hide_media_controls(self.video)
@@ -219,7 +407,7 @@ class PreviewPlayer(Gtk.Box):
 
     def _emit_position(self, position: float | None = None) -> None:
         if self.on_position_changed is not None:
-            self.on_position_changed(self.get_position() if position is None else position, self._is_playing)
+            self.on_position_changed(self._timeline_position if position is None else position, self._is_playing)
 
     def set_crop(self, enabled: bool, x: float, y: float, width: float, height: float) -> None:
         self._crop_enabled = enabled
@@ -246,12 +434,37 @@ class PreviewPlayer(Gtk.Box):
 
     def set_timeline_audio_clips(self, clips: list[object]) -> None:
         self._timeline_audio_clips = list(clips)
-        self._sync_timeline_audio(self.get_position())
+        active_ids = {str(getattr(clip, "id", "")) for clip in self._timeline_audio_clips}
+        for clip_id in list(self._audio_players):
+            if clip_id not in active_ids:
+                player = self._audio_players.pop(clip_id)
+                player.set_state(Gst.State.NULL)
+        self._sync_timeline_audio(self._timeline_position)
 
     def set_original_audio_preview_enabled(self, enabled: bool) -> None:
+        self._original_audio_enabled = enabled
+        self._apply_stream_mute(self._timeline_position)
+
+    def _apply_stream_mute(self, timeline_pos: float) -> None:
         stream = self.video.get_media_stream()
-        if stream is not None and hasattr(stream, "set_muted"):
-            stream.set_muted(not enabled)
+        if stream is None or not hasattr(stream, "set_muted"):
+            return
+        if not self._original_audio_enabled or self._in_gap:
+            stream.set_muted(True)
+            return
+        seg = self._segment_at(timeline_pos)
+        if seg is not None:
+            group_id = getattr(seg, "linked_group_id", None)
+            if group_id is not None:
+                linked = [
+                    clip
+                    for clip in self._original_audio_clips
+                    if getattr(clip, "linked_group_id", None) == group_id
+                ]
+                if not linked or any(getattr(clip, "muted", False) for clip in linked):
+                    stream.set_muted(True)
+                    return
+        stream.set_muted(False)
 
     def _draw_crop_overlay(self, _area: Gtk.DrawingArea, cr: CairoContext, width: int, height: int) -> None:
         if not self._crop_enabled:
@@ -513,49 +726,62 @@ class PreviewPlayer(Gtk.Box):
             self.toggle_playback()
 
     def _sync_timeline_audio(self, position: float) -> None:
-        clip = self._audio_clip_at(position)
-        if clip is None:
-            self._pause_timeline_audio()
-            self._active_audio_clip_id = None
-            return
-        clip_id = getattr(clip, "id", None)
-        if self._audio_player is None or self._active_audio_clip_id != clip_id:
-            self._stop_timeline_audio()
-            self._audio_player = Gst.ElementFactory.make("playbin")
-            if self._audio_player is None:
-                return
-            self._audio_player.set_property("uri", Path(getattr(clip, "source_path")).resolve().as_uri())
-            self._active_audio_clip_id = clip_id
-        clip_offset = max(position - float(getattr(clip, "timeline_start")), 0.0)
-        source_position = float(getattr(clip, "source_in", 0.0)) + clip_offset
-        should_seek = True
-        if self._audio_player.current_state in {Gst.State.PLAYING, Gst.State.PAUSED}:
-            success, current = self._audio_player.query_position(Gst.Format.TIME)
-            if success:
-                current_seconds = current / Gst.SECOND
-                should_seek = abs(current_seconds - source_position) > 0.35
-        if should_seek:
-            self._audio_player.seek_simple(
-                Gst.Format.TIME,
-                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
-                int(source_position * Gst.SECOND),
-            )
-        self._audio_player.set_state(Gst.State.PLAYING if self._is_playing else Gst.State.PAUSED)
+        active_targets = self._active_audio_targets(position)
+        active_ids = set(active_targets)
+        for clip_id, player in list(self._audio_players.items()):
+            if clip_id not in active_ids:
+                player.set_state(Gst.State.PAUSED)
 
-    def _audio_clip_at(self, position: float) -> object | None:
+        for clip_id, (clip, source_position) in active_targets.items():
+            player = self._audio_players.get(clip_id)
+            if player is None:
+                player = Gst.ElementFactory.make("playbin")
+                if player is None:
+                    continue
+                player.set_property("uri", Path(getattr(clip, "source_path")).resolve().as_uri())
+                self._audio_players[clip_id] = player
+            should_seek = True
+            if player.current_state in {Gst.State.PLAYING, Gst.State.PAUSED}:
+                success, current = player.query_position(Gst.Format.TIME)
+                if success:
+                    current_seconds = current / Gst.SECOND
+                    should_seek = abs(current_seconds - source_position) > 0.35
+            if should_seek:
+                player.seek_simple(
+                    Gst.Format.TIME,
+                    Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+                    int(source_position * Gst.SECOND),
+                )
+            player.set_state(Gst.State.PLAYING if self._is_playing else Gst.State.PAUSED)
+
+    def _active_audio_targets(self, position: float) -> dict[str, tuple[object, float]]:
+        targets: dict[str, tuple[object, float]] = {}
         for clip in self._timeline_audio_clips:
             if getattr(clip, "muted", False):
                 continue
-            if float(getattr(clip, "timeline_start")) <= position < float(getattr(clip, "timeline_end")):
-                return clip
-        return None
+            clip_id = str(getattr(clip, "id", ""))
+            if not clip_id:
+                continue
+            t_start = float(getattr(clip, "timeline_start", 0.0))
+            t_end = float(getattr(clip, "timeline_end", 0.0))
+            duration = max(t_end - t_start, 0.0)
+            if duration <= 0 or position < t_start:
+                continue
+            loop = bool(getattr(clip, "loop", False))
+            if not loop and position >= t_end:
+                continue
+            if loop and self._duration > 0 and position >= self._duration:
+                continue
+            clip_offset = (position - t_start) % duration if loop else (position - t_start)
+            source_in = float(getattr(clip, "source_in", 0.0))
+            targets[clip_id] = (clip, source_in + clip_offset)
+        return targets
 
     def _pause_timeline_audio(self) -> None:
-        if self._audio_player is not None:
-            self._audio_player.set_state(Gst.State.PAUSED)
+        for player in self._audio_players.values():
+            player.set_state(Gst.State.PAUSED)
 
     def _stop_timeline_audio(self) -> None:
-        if self._audio_player is not None:
-            self._audio_player.set_state(Gst.State.NULL)
-        self._audio_player = None
-        self._active_audio_clip_id = None
+        for player in self._audio_players.values():
+            player.set_state(Gst.State.NULL)
+        self._audio_players.clear()

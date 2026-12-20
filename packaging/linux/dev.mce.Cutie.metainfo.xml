@@ -5,22 +5,30 @@
   <project_license>MIT</project_license>
   <name>Cutie</name>
   <summary>Lightweight FFmpeg video editing</summary>
+  <developer id="dev.mce">
+    <name>Meric Enes Kayalar</name>
+  </developer>
   <description>
     <p>
       Cutie is a Linux GTK4/libadwaita app for lightweight video editing,
-      cropping, timeline edits, audio replacement, and format conversion.
+      cropping, timeline edits, audio replacement or mixing, and format conversion.
     </p>
   </description>
   <launchable type="desktop-id">dev.mce.Cutie.desktop</launchable>
   <content_rating type="oars-1.1" />
   <url type="homepage">https://github.com/merchizm/cutie</url>
-  <screenshots>
-    <screenshot type="default">
-      <caption>TODO: Add a production screenshot before publishing.</caption>
-      <image>TODO</image>
-    </screenshot>
-  </screenshots>
+  <url type="bugtracker">https://github.com/merchizm/cutie/issues</url>
+  <url type="vcs-browser">https://github.com/merchizm/cutie</url>
+  <provides>
+    <binary>cutie</binary>
+    <mediatype>video/mp4</mediatype>
+    <mediatype>video/x-matroska</mediatype>
+    <mediatype>video/webm</mediatype>
+    <mediatype>video/quicktime</mediatype>
+    <mediatype>video/x-msvideo</mediatype>
+  </provides>
   <releases>
-    <release version="0.1.0" date="TODO" />
+    <release version="0.2.0" date="2026-12-20" />
+    <release version="0.1.0" date="2026-07-11" />
   </releases>
 </component>

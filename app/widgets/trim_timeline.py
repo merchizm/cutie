@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable
 from pathlib import Path
 
@@ -39,6 +40,8 @@ class TrimTimeline(Gtk.Box):
         self.on_clip_moved: Callable[[str, float], None] | None = None
         self.on_clip_trimmed: Callable[[str, str, float], None] | None = None
         self.on_files_dropped: Callable[[list[Path], float, str], None] | None = None
+        self.on_drag_begin_edit: Callable[[], None] | None = None
+        self.on_drag_end_edit: Callable[[], None] | None = None
 
         self._duration = 0.0
         self._position = 0.0
@@ -56,11 +59,13 @@ class TrimTimeline(Gtk.Box):
         self._audio_clips_by_start: list[AudioClip] = []
         self._selected_clip_id: str | None = "video"
         self._zoom = 1.0
+        self._scroll_offset = 0.0
         self._last_position_draw_x: float | None = None
         self._drag_mode: str | None = None
         self._drag_start_x = 0.0
         self._drag_initial_clip_start: float | None = None
         self._drag_clip_id: str | None = None
+        self._drag_editing = False
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         title = Gtk.Label(label="Timeline")
@@ -102,6 +107,10 @@ class TrimTimeline(Gtk.Box):
         drag.connect("drag-end", self._drag_end)
         self.area.add_controller(drag)
 
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+        scroll.connect("scroll", self._scrolled)
+        self.area.add_controller(scroll)
+
         try:
             drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
             drop.connect("drop", self._files_dropped)
@@ -118,14 +127,19 @@ class TrimTimeline(Gtk.Box):
         self._position = 0.0
         self._trim_start = 0.0
         self._trim_end = self._duration
+        self._scroll_offset = 0.0
         self.set_sensitive(True)
         self._invalidate_position_draw_cache()
         self.area.queue_draw()
 
     def update_duration(self, duration: float) -> None:
+        previous_duration = self._duration
         self._duration = max(duration, 0.0)
         self._position = clamp_time(self._position, 0, self._duration)
-        self._trim_end = max(self._trim_end, self._duration)
+        if self._trim_end >= previous_duration - 1e-4 or self._trim_end > self._duration:
+            self._trim_end = self._duration
+        self._trim_start = clamp_time(self._trim_start, 0, self._trim_end)
+        self._clamp_scroll_offset()
         self._invalidate_position_draw_cache()
         self.area.queue_draw()
 
@@ -136,8 +150,9 @@ class TrimTimeline(Gtk.Box):
     def set_position(self, seconds: float) -> None:
         previous_x = self._last_position_draw_x if self._last_position_draw_x is not None else self._position_draw_x()
         self._position = clamp_time(seconds, 0, self._duration)
+        scrolled = self._ensure_position_visible()
         next_x = self._position_draw_x()
-        if previous_x is None or next_x is None or abs(next_x - previous_x) >= 0.5:
+        if scrolled or previous_x is None or next_x is None or abs(next_x - previous_x) >= 0.5:
             self._last_position_draw_x = next_x
             self.area.queue_draw()
 
@@ -183,19 +198,78 @@ class TrimTimeline(Gtk.Box):
         self.area.queue_draw()
 
     def zoom_in(self) -> None:
-        self._zoom = min(self._zoom * 1.5, 6.0)
-        self._invalidate_position_draw_cache()
-        self.area.queue_draw()
+        self._set_zoom(min(self._zoom * 1.5, 6.0))
 
     def zoom_out(self) -> None:
-        self._zoom = max(self._zoom / 1.5, 0.5)
-        self._invalidate_position_draw_cache()
-        self.area.queue_draw()
+        self._set_zoom(max(self._zoom / 1.5, 0.5))
 
     def fit(self) -> None:
         self._zoom = 1.0
+        self._scroll_offset = 0.0
         self._invalidate_position_draw_cache()
         self.area.queue_draw()
+
+    def _set_zoom(self, zoom: float) -> None:
+        self._zoom = zoom
+        visible = self._visible_duration()
+        if self._duration > visible:
+            self._scroll_offset = clamp_time(
+                self._position - visible / 2,
+                0.0,
+                max(self._duration - visible, 0.0),
+            )
+        else:
+            self._scroll_offset = 0.0
+        self._invalidate_position_draw_cache()
+        self.area.queue_draw()
+
+    def _clamp_scroll_offset(self) -> None:
+        max_offset = max(self._duration - self._visible_duration(), 0.0)
+        self._scroll_offset = clamp_time(self._scroll_offset, 0.0, max_offset)
+
+    def _ensure_position_visible(self) -> bool:
+        if self._zoom <= 1.0 or self._duration <= 0:
+            if self._scroll_offset != 0.0:
+                self._scroll_offset = 0.0
+                return True
+            return False
+        visible = self._visible_duration()
+        max_offset = max(self._duration - visible, 0.0)
+        if self._position < self._scroll_offset:
+            self._scroll_offset = clamp_time(self._position, 0.0, max_offset)
+            return True
+        if self._position > self._scroll_offset + visible:
+            self._scroll_offset = clamp_time(self._position - visible, 0.0, max_offset)
+            return True
+        return False
+
+    def _scrolled(
+        self,
+        controller: Gtk.EventControllerScroll,
+        dx: float,
+        dy: float,
+    ) -> bool:
+        if self._duration <= 0:
+            return False
+        state = controller.get_current_event_state()
+        if state & Gdk.ModifierType.CONTROL_MASK:
+            delta = dy if abs(dy) >= abs(dx) else dx
+            if delta < 0:
+                self.zoom_in()
+            elif delta > 0:
+                self.zoom_out()
+            return True
+        if self._zoom <= 1.0:
+            return False
+        pan_units = dx if abs(dx) > 0.01 else dy
+        if abs(pan_units) <= 0.001:
+            return False
+        step = self._visible_duration() * 0.12 * pan_units
+        max_offset = max(self._duration - self._visible_duration(), 0.0)
+        self._scroll_offset = clamp_time(self._scroll_offset + step, 0.0, max_offset)
+        self._invalidate_position_draw_cache()
+        self.area.queue_draw()
+        return True
 
     def get_trim(self) -> tuple[float, float]:
         return self._trim_start, self._trim_end
@@ -233,21 +307,28 @@ class TrimTimeline(Gtk.Box):
             self._draw_label(cr, "Open a video to build a timeline", left + 16, video_y + 25, muted)
             return
 
-        tick_step = self._tick_step()
-        visible_duration = self._visible_duration()
-        tick = 0.0
-        while tick <= visible_duration + 0.01:
-            x = self._time_to_x(tick, left, timeline_w)
-            cr.set_source_rgba(muted[0], muted[1], muted[2], 0.4)
-            cr.move_to(x, ruler_y + 4)
-            cr.line_to(x, ruler_y + 16)
-            cr.stroke()
-            self._draw_label(cr, seconds_to_label(tick), x + 4, ruler_y - 2, muted, 11)
-            tick += tick_step
-
         self._draw_track_backplate(cr, left, video_y, timeline_w, track_h)
         if self._has_original_audio or self._audio_clips:
             self._draw_track_backplate(cr, left, audio_y, timeline_w, track_h)
+
+        cr.save()
+        cr.rectangle(left - 6, 0, timeline_w + 12, height)
+        cr.clip()
+
+        tick_step = self._tick_step()
+        range_start, range_end = self._visible_range()
+        tick = math.floor(range_start / tick_step) * tick_step
+        if tick < range_start:
+            tick += tick_step
+        while tick <= min(range_end, max(self._duration, range_end)) + 0.01:
+            x = self._time_to_x(tick, left, timeline_w)
+            if left - 2 <= x <= left + timeline_w + 2:
+                cr.set_source_rgba(muted[0], muted[1], muted[2], 0.4)
+                cr.move_to(x, ruler_y + 4)
+                cr.line_to(x, ruler_y + 16)
+                cr.stroke()
+                self._draw_label(cr, seconds_to_label(tick), x + 4, ruler_y - 2, muted, 11)
+            tick += tick_step
 
         trim_x = self._time_to_x(self._trim_start, left, timeline_w)
         trim_w = max(self._time_to_x(self._trim_end, left, timeline_w) - trim_x, 8)
@@ -318,14 +399,21 @@ class TrimTimeline(Gtk.Box):
             self._draw_audio_clip(cr, trim_x, music_y, trim_w, 18, audio_color, self._audio_name, False)
 
         playhead_x = self._time_to_x(self._position, left, timeline_w)
-        playhead_bottom = audio_y + track_h + 10 if self._has_original_audio or self._audio_clips else video_y + track_h + 10
-        cr.set_source_rgba(1, 1, 1, 0.95)
-        cr.set_line_width(2)
-        cr.move_to(playhead_x, ruler_y + 2)
-        cr.line_to(playhead_x, playhead_bottom)
-        cr.stroke()
-        cr.arc(playhead_x, ruler_y + 1, 5, 0, 6.283)
-        cr.fill()
+        if left - 4 <= playhead_x <= left + timeline_w + 4:
+            playhead_bottom = (
+                audio_y + track_h + 10
+                if self._has_original_audio or self._audio_clips
+                else video_y + track_h + 10
+            )
+            cr.set_source_rgba(1, 1, 1, 0.95)
+            cr.set_line_width(2)
+            cr.move_to(playhead_x, ruler_y + 2)
+            cr.line_to(playhead_x, playhead_bottom)
+            cr.stroke()
+            cr.arc(playhead_x, ruler_y + 1, 5, 0, 6.283)
+            cr.fill()
+
+        cr.restore()
 
     def _draw_track_backplate(self, cr: CairoContext, x: float, y: float, width: float, height: float) -> None:
         _rounded_rect(cr, x, y, width, height, 7)
@@ -458,6 +546,7 @@ class TrimTimeline(Gtk.Box):
     def _drag_begin(self, _gesture: Gtk.GestureDrag, x: float, y: float) -> None:
         self._drag_start_x = x
         self._drag_initial_clip_start = None
+        self._drag_editing = False
         mode = self._hit_test(x, y)
         if mode and mode.startswith("clip:"):
             self._drag_mode = "move-clip"
@@ -473,13 +562,22 @@ class TrimTimeline(Gtk.Box):
             self._drag_mode = mode or "playhead"
             self._drag_clip_id = None
 
+        if self._drag_mode in {"move-clip", "left", "right", "left-handle", "right-handle"}:
+            self._drag_editing = True
+            if self.on_drag_begin_edit is not None:
+                self.on_drag_begin_edit()
+
     def _drag_update(self, _gesture: Gtk.GestureDrag, offset_x: float, _offset_y: float) -> None:
         self._apply_drag(self._drag_start_x + offset_x)
 
     def _drag_end(self, _gesture: Gtk.GestureDrag, _offset_x: float, _offset_y: float) -> None:
+        was_editing = self._drag_editing
+        self._drag_editing = False
         self._drag_mode = None
         self._drag_clip_id = None
         self._drag_initial_clip_start = None
+        if was_editing and self.on_drag_end_edit is not None:
+            self.on_drag_end_edit()
 
     def _apply_drag(self, x: float) -> None:
         seconds = self._x_to_time(x)
@@ -505,6 +603,8 @@ class TrimTimeline(Gtk.Box):
 
     def _hit_test(self, x: float, y: float) -> str | None:
         left, timeline_w = self._geometry()
+        if x < left - 8 or x > left + timeline_w + 8:
+            return None
         video_y = TimelineLayout.VIDEO_Y
         audio_y = TimelineLayout.AUDIO_Y
         track_h = TimelineLayout.TRACK_HEIGHT
@@ -585,12 +685,12 @@ class TrimTimeline(Gtk.Box):
     def _time_to_x(self, seconds: float, left: float, timeline_w: float) -> float:
         if self._duration <= 0:
             return left
-        return left + (seconds / self._visible_duration()) * timeline_w
+        return left + ((seconds - self._scroll_offset) / self._visible_duration()) * timeline_w
 
     def _x_to_time(self, x: float) -> float:
         left, timeline_w = self._geometry()
         fraction = (x - left) / timeline_w
-        return clamp_time(fraction * self._visible_duration(), 0, self._duration)
+        return clamp_time(self._scroll_offset + fraction * self._visible_duration(), 0, self._duration)
 
     def _geometry(self) -> tuple[int, int]:
         width = max(self.area.get_width(), 1)
@@ -614,7 +714,7 @@ class TrimTimeline(Gtk.Box):
         return max(self._duration / self._zoom, 0.001)
 
     def _visible_range(self) -> tuple[float, float]:
-        return 0.0, self._visible_duration()
+        return self._scroll_offset, self._scroll_offset + self._visible_duration()
 
     def _visible_video_segments(self) -> list[tuple[int, VideoSegment]]:
         start, end = self._visible_range()

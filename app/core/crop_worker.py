@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-import subprocess
-import tempfile
-import threading
 import logging
+import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
 from app.core.ffmpeg_errors import summarize_ffmpeg_stderr
+from app.utils.paths import app_temp_dir
 from app.utils.timecode import seconds_to_timecode
 
 
@@ -32,7 +32,7 @@ class CropWorker:
         self.duration = max(duration, 0.001)
         self.on_done = on_done
         self.dispatch_done = dispatch_done
-        self.output_path = Path(tempfile.gettempdir()) / "cutie" / f"cropped_{uuid4().hex}.mp4"
+        self.output_path = app_temp_dir() / f"cropped_{uuid4().hex}.mp4"
         self.temp_files = [self.output_path]
         self._thread: threading.Thread | None = None
         self._process: subprocess.Popen[str] | None = None
@@ -50,6 +50,16 @@ class CropWorker:
             process = self._process
         if process and process.poll() is None:
             process.terminate()
+
+    def wait(self, timeout: float = 2.0) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        with self._lock:
+            process = self._process
+        if process and process.poll() is None:
+            process.kill()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
 
     def cleanup(self, keep: set[Path] | None = None) -> None:
         keep = keep or set()
@@ -86,6 +96,8 @@ class CropWorker:
             self.output_path.unlink(missing_ok=True)
             self._emit_done(False, None, "Crop cancelled.")
         else:
+            if not success:
+                self.output_path.unlink(missing_ok=True)
             self._emit_done(success, self.output_path if success else None, message)
 
     def _run_command(self, command: list[str]) -> tuple[bool, str]:
